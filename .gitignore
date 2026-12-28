@@ -1,0 +1,5 @@
+.DS_Store
+*.app/
+profiles/
+backups/
+state.json

@@ -1,0 +1,755 @@
+#!/usr/bin/env python3
+"""
+claude-switch — Fast CLI account switcher for Claude Desktop on macOS.
+
+Swaps only the lightweight auth/session files inside
+~/Library/Application Support/Claude (typically <10 MB), leaving heavy shared
+data (vm_bundles, claude-code, Extensions, claude_desktop_config.json, Cache)
+untouched so switching takes ~1-2 seconds.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+CLAUDE_APP_NAME = "Claude"
+CLAUDE_SUPPORT_DIR = Path.home() / "Library" / "Application Support" / "Claude"
+SWITCHER_HOME = Path.home() / ".claude-desktop-switcher"
+PROFILES_DIR = SWITCHER_HOME / "profiles"
+BACKUP_DIR = SWITCHER_HOME / "backups" / "last-before-switch"
+STATE_FILE = SWITCHER_HOME / "state.json"
+GUI_APP_PATH = Path.home() / "Applications" / "ClaudeSwitcher.app"
+
+# Lightweight session/auth items inside ~/Library/Application Support/Claude
+SESSION_FILES = [
+    "Cookies",
+    "Cookies-journal",
+    "DIPS",
+    "DIPS-wal",
+    "DIPS-shm",
+    "Network Persistent State",
+    "Preferences",
+    "SharedStorage",
+    "SharedStorage-wal",
+    "Trust Tokens",
+    "Trust Tokens-journal",
+    "config.json",
+    "plan-usage-history.json",
+    "buddy-tokens.json",
+    "fcache",
+    "ccd-ids.json",
+    "clear-organizations.json",
+]
+
+SESSION_DIRS = [
+    "Local Storage",
+    "Session Storage",
+    "IndexedDB",
+    "WebStorage",
+]
+
+PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
+
+
+class SwitcherError(RuntimeError):
+    pass
+
+
+def ensure_dirs() -> None:
+    SWITCHER_HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+    PROFILES_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    BACKUP_DIR.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.chmod(SWITCHER_HOME, 0o700)
+        os.chmod(PROFILES_DIR, 0o700)
+    except OSError:
+        pass
+
+
+def load_state() -> Dict[str, Any]:
+    ensure_dirs()
+    if not STATE_FILE.exists():
+        return {"active": None, "order": [], "profiles": {}}
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        data.setdefault("active", None)
+        data.setdefault("order", [])
+        data.setdefault("profiles", {})
+        return data
+    except Exception as exc:
+        raise SwitcherError(f"Không đọc được file trạng thái {STATE_FILE}: {exc}")
+
+
+def save_state(state: Dict[str, Any]) -> None:
+    ensure_dirs()
+    tmp = STATE_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(STATE_FILE)
+
+
+def validate_profile_name(name: str) -> str:
+    if not PROFILE_NAME_RE.match(name):
+        raise SwitcherError(
+            f"Tên profile không hợp lệ: '{name}'. Chỉ dùng chữ, số, '.', '_', '-' (tối đa 48 ký tự)."
+        )
+    reserved = {
+        "list", "ls", "next", "n", "prev", "p", "use", "save", "add",
+        "add-prepare", "add-cancel", "rm", "remove", "rename", "reorder",
+        "status", "restore-backup", "gui", "note",
+    }
+    if name in reserved:
+        raise SwitcherError(f"Tên '{name}' trùng với tên lệnh. Hãy chọn tên khác (ví dụ: acc1, work, personal).")
+    return name
+
+
+def now_iso() -> str:
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def read_account_info(base_dir: Path) -> Dict[str, Optional[str]]:
+    cfg_path = base_dir / "config.json"
+    if not cfg_path.exists():
+        return {"account_uuid": None, "org_uuid": None}
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        acc = data.get("lastKnownAccountUuid")
+        org = data.get("lastActiveOrgUuid")
+        return {
+            "account_uuid": str(acc) if acc else None,
+            "org_uuid": str(org) if org else None,
+        }
+    except Exception:
+        return {"account_uuid": None, "org_uuid": None}
+
+
+def read_account_uuid(base_dir: Path) -> Optional[str]:
+    return read_account_info(base_dir)["account_uuid"]
+
+
+def read_usage_stats(base_dir: Path) -> Optional[Dict[str, Any]]:
+    """Read latest 5h (fh) and 7d (sd) usage percentages from plan-usage-history.json."""
+    usage_path = base_dir / "plan-usage-history.json"
+    if not usage_path.exists():
+        return None
+    try:
+        data = json.loads(usage_path.read_text(encoding="utf-8"))
+        samples = data.get("samples") or []
+        if not samples:
+            return None
+        org_uuid = read_account_info(base_dir).get("org_uuid")
+        matched = [s for s in samples if org_uuid and s.get("org") == org_uuid]
+        latest = matched[-1] if matched else samples[-1]
+        u = latest.get("u") or {}
+        return {
+            "fh": u.get("fh"),
+            "sd": u.get("sd"),
+            "t": latest.get("t"),
+            "org": latest.get("org"),
+        }
+    except Exception:
+        return None
+
+
+def format_usage_short(usage: Optional[Dict[str, Any]]) -> str:
+    if not usage:
+        return "-"
+    fh = usage.get("fh")
+    sd = usage.get("sd")
+    fh_s = f"{fh}%" if fh is not None else "-"
+    sd_s = f"{sd}%" if sd is not None else "-"
+    return f"5h:{fh_s} 7d:{sd_s}"
+
+
+def is_claude_running() -> bool:
+    res = subprocess.run(["pgrep", "-x", CLAUDE_APP_NAME], capture_output=True)
+    return res.returncode == 0
+
+
+def quit_claude(timeout: float = 10.0) -> bool:
+    """Gracefully quit Claude Desktop and wait until all processes exit."""
+    if not is_claude_running():
+        return False
+
+    print("Đang đóng Claude Desktop...")
+    subprocess.run(
+        ["osascript", "-e", f'tell application "{CLAUDE_APP_NAME}" to quit'],
+        capture_output=True,
+    )
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not is_claude_running():
+            # Give Electron a brief moment to finish flushing SQLite/LevelDB
+            time.sleep(0.4)
+            return True
+        time.sleep(0.25)
+
+    # Escalate to SIGTERM
+    subprocess.run(["pkill", "-TERM", "-x", CLAUDE_APP_NAME], capture_output=True)
+    deadline = time.monotonic() + 4.0
+    while time.monotonic() < deadline:
+        if not is_claude_running():
+            time.sleep(0.4)
+            return True
+        time.sleep(0.25)
+
+    # Final fallback: SIGKILL
+    subprocess.run(["pkill", "-KILL", "-x", CLAUDE_APP_NAME], capture_output=True)
+    time.sleep(0.5)
+    if is_claude_running():
+        raise SwitcherError("Không thể đóng Claude Desktop. Hãy đóng app thủ công rồi thử lại.")
+    return True
+
+
+def launch_claude() -> None:
+    print("Đang mở lại Claude Desktop...")
+    res = subprocess.run(["open", "-a", CLAUDE_APP_NAME], capture_output=True, text=True)
+    if res.returncode != 0:
+        raise SwitcherError(f"Không mở được Claude Desktop: {res.stderr.strip()}")
+    subprocess.run(
+        ["osascript", "-e", f'tell application "{CLAUDE_APP_NAME}" to activate'],
+        capture_output=True,
+    )
+
+
+def copy_session_data(src: Path, dst: Path) -> int:
+    """Copy only session files/dirs from src to dst. Returns count of copied items."""
+    if dst.exists():
+        shutil.rmtree(dst)
+    dst.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    copied = 0
+    for fname in SESSION_FILES:
+        src_file = src / fname
+        if src_file.is_file():
+            shutil.copy2(src_file, dst / fname)
+            copied += 1
+
+    for dname in SESSION_DIRS:
+        src_dir = src / dname
+        if src_dir.is_dir():
+            shutil.copytree(src_dir, dst / dname, symlinks=True)
+            copied += 1
+
+    return copied
+
+
+def clear_live_session() -> None:
+    """Remove only session/auth files from Claude Desktop's live directory."""
+    for fname in SESSION_FILES:
+        target = CLAUDE_SUPPORT_DIR / fname
+        if target.is_file() or target.is_symlink():
+            target.unlink()
+
+    for dname in SESSION_DIRS:
+        target = CLAUDE_SUPPORT_DIR / dname
+        if target.is_dir():
+            shutil.rmtree(target)
+
+
+def apply_session_data(profile_dir: Path) -> int:
+    """Replace live Claude Desktop session files with files from profile_dir."""
+    if not CLAUDE_SUPPORT_DIR.is_dir():
+        raise SwitcherError(f"Không tìm thấy thư mục Claude Desktop: {CLAUDE_SUPPORT_DIR}")
+
+    clear_live_session()
+
+    restored = 0
+    for fname in SESSION_FILES:
+        src_file = profile_dir / fname
+        if src_file.is_file():
+            shutil.copy2(src_file, CLAUDE_SUPPORT_DIR / fname)
+            restored += 1
+
+    for dname in SESSION_DIRS:
+        src_dir = profile_dir / dname
+        if src_dir.is_dir():
+            shutil.copytree(src_dir, CLAUDE_SUPPORT_DIR / dname, symlinks=True)
+            restored += 1
+
+    return restored
+
+
+def backup_live_session() -> None:
+    if CLAUDE_SUPPORT_DIR.is_dir():
+        copy_session_data(CLAUDE_SUPPORT_DIR, BACKUP_DIR)
+
+
+def sync_active_profile_if_safe(state: Dict[str, Any]) -> None:
+    """Save refreshed cookies/tokens of the currently active profile before switching away."""
+    active = state.get("active")
+    if not active or active not in state["profiles"]:
+        return
+
+    profile_dir = PROFILES_DIR / active
+    if not profile_dir.is_dir():
+        return
+
+    recorded_uuid = state["profiles"][active].get("account_uuid")
+    live_uuid = read_account_uuid(CLAUDE_SUPPORT_DIR)
+
+    if not live_uuid:
+        # Live Claude Desktop is signed out; never overwrite a saved profile with an empty session!
+        return
+
+    if recorded_uuid and recorded_uuid != live_uuid:
+        print(
+            f"Cảnh báo: Tài khoản đang đăng nhập ({live_uuid[:8]}...) khác với profile '{active}' "
+            f"({recorded_uuid[:8]}...). Giữ nguyên bản lưu của '{active}' và backup phiên hiện tại."
+        )
+        return
+
+    copy_session_data(CLAUDE_SUPPORT_DIR, profile_dir)
+    if live_uuid:
+        state["profiles"][active]["account_uuid"] = live_uuid
+    state["profiles"][active]["last_saved"] = now_iso()
+
+
+def format_uuid(uuid: Optional[str]) -> str:
+    if not uuid:
+        return "-"
+    return uuid[:8]
+
+
+def cmd_save(args: argparse.Namespace) -> None:
+    name = validate_profile_name(args.name)
+    state = load_state()
+
+    if not CLAUDE_SUPPORT_DIR.is_dir():
+        raise SwitcherError(f"Không tìm thấy thư mục Claude Desktop: {CLAUDE_SUPPORT_DIR}")
+
+    was_running = quit_claude()
+    live_uuid = read_account_uuid(CLAUDE_SUPPORT_DIR)
+
+    profile_dir = PROFILES_DIR / name
+    count = copy_session_data(CLAUDE_SUPPORT_DIR, profile_dir)
+
+    meta = state["profiles"].get(name, {})
+    meta.setdefault("created_at", now_iso())
+    meta["last_saved"] = now_iso()
+    meta["last_used"] = now_iso()
+    meta["account_uuid"] = live_uuid
+    if args.note is not None:
+        meta["note"] = args.note
+
+    state["profiles"][name] = meta
+    if name not in state["order"]:
+        state["order"].append(name)
+    state["active"] = name
+    save_state(state)
+
+    print(f"Đã lưu phiên hiện tại vào profile '{name}' ({count} mục, account: {format_uuid(live_uuid)}).")
+
+    if not args.no_launch and (was_running or args.launch):
+        launch_claude()
+
+
+def cmd_add(args: argparse.Namespace) -> None:
+    name = validate_profile_name(args.name)
+    state = load_state()
+
+    if name in state["profiles"] and not args.force:
+        raise SwitcherError(f"Profile '{name}' đã tồn tại. Dùng --force để ghi đè hoặc chọn tên khác.")
+
+    quit_claude()
+    sync_active_profile_if_safe(state)
+    backup_live_session()
+
+    print("Đang xóa phiên đăng nhập hiện tại để đăng nhập tài khoản mới...")
+    clear_live_session()
+    launch_claude()
+
+    print()
+    print(f"==> Hãy đăng nhập tài khoản '{name}' trên cửa sổ Claude Desktop vừa mở.")
+    try:
+        input("==> Sau khi đăng nhập xong và vào được màn hình chat, nhấn [Enter] để lưu profile (Ctrl+C để hủy)...")
+    except KeyboardInterrupt:
+        print("\nĐã hủy. Đang khôi phục phiên trước đó...")
+        quit_claude()
+        if BACKUP_DIR.is_dir():
+            apply_session_data(BACKUP_DIR)
+        launch_claude()
+        sys.exit(1)
+
+    quit_claude()
+    live_uuid = read_account_uuid(CLAUDE_SUPPORT_DIR)
+    profile_dir = PROFILES_DIR / name
+    count = copy_session_data(CLAUDE_SUPPORT_DIR, profile_dir)
+
+    meta = {
+        "created_at": now_iso(),
+        "last_saved": now_iso(),
+        "last_used": now_iso(),
+        "account_uuid": live_uuid,
+        "note": args.note or "",
+    }
+    state["profiles"][name] = meta
+    if name not in state["order"]:
+        state["order"].append(name)
+    state["active"] = name
+    save_state(state)
+
+    print(f"Đã thêm và kích hoạt profile '{name}' ({count} mục, account: {format_uuid(live_uuid)}).")
+    if not args.no_launch:
+        launch_claude()
+
+
+def switch_to_profile(name: str, no_launch: bool = False) -> None:
+    state = load_state()
+    if name not in state["profiles"]:
+        raise SwitcherError(f"Không tìm thấy profile '{name}'. Chạy `claude-switch list` để xem danh sách.")
+
+    profile_dir = PROFILES_DIR / name
+    if not profile_dir.is_dir():
+        raise SwitcherError(f"Thư mục dữ liệu của profile '{name}' bị thiếu: {profile_dir}")
+
+    quit_claude()
+    sync_active_profile_if_safe(state)
+    backup_live_session()
+
+    restored = apply_session_data(profile_dir)
+    state["active"] = name
+    state["profiles"][name]["last_used"] = now_iso()
+    save_state(state)
+
+    uuid = state["profiles"][name].get("account_uuid")
+    note = state["profiles"][name].get("note") or ""
+    note_str = f" — {note}" if note else ""
+    print(f"Đã chuyển sang profile '{name}' (account: {format_uuid(uuid)}, {restored} mục){note_str}.")
+
+    if not no_launch:
+        launch_claude()
+
+
+def cmd_use(args: argparse.Namespace) -> None:
+    switch_to_profile(args.name, no_launch=args.no_launch)
+
+
+def cmd_cycle(step: int, no_launch: bool = False) -> None:
+    state = load_state()
+    order: List[str] = [p for p in state["order"] if p in state["profiles"]]
+    if not order:
+        raise SwitcherError(
+            "Chưa có profile nào. Hãy lưu tài khoản hiện tại bằng: claude-switch save acc1"
+        )
+    if len(order) == 1:
+        print(f"Chỉ có 1 profile ('{order[0]}'). Dùng `claude-switch add <tên>` để thêm tài khoản khác.")
+        if state.get("active") != order[0]:
+            switch_to_profile(order[0], no_launch=no_launch)
+        return
+
+    active = state.get("active")
+    if active in order:
+        idx = (order.index(active) + step) % len(order)
+    else:
+        idx = 0
+    target = order[idx]
+    switch_to_profile(target, no_launch=no_launch)
+
+
+def cmd_list(_args: argparse.Namespace) -> None:
+    state = load_state()
+    order: List[str] = [p for p in state["order"] if p in state["profiles"]]
+    if not order:
+        print("Chưa có profile nào được lưu.")
+        print("Bắt đầu nhanh:")
+        print("  1. claude-switch save acc1        # Lưu tài khoản đang đăng nhập")
+        print("  2. claude-switch add acc2         # Đăng nhập và lưu tài khoản thứ 2")
+        print("  3. claude-switch next             # Đổi xoay vòng liên tục")
+        return
+
+    active = state.get("active")
+    print(f"{'':2} {'#':>2}  {'PROFILE':<16} {'USAGE (5h / 7d)':<18} {'LẦN DÙNG CUỐI':<19} GHI CHÚ")
+    print("-" * 78)
+    for i, name in enumerate(order, 1):
+        meta = state["profiles"][name]
+        marker = "*" if name == active else " "
+        src_dir = CLAUDE_SUPPORT_DIR if name == active else (PROFILES_DIR / name)
+        usage = read_usage_stats(src_dir)
+        if not usage and name == active:
+            usage = read_usage_stats(PROFILES_DIR / name)
+        usage_str = format_usage_short(usage)
+        last_used = (meta.get("last_used") or "-")[:19].replace("T", " ")
+        note = meta.get("note") or ""
+        print(f"{marker:2} {i:>2}  {name:<16} {usage_str:<18} {last_used:<19} {note}")
+
+
+def cmd_status(_args: argparse.Namespace) -> None:
+    state = load_state()
+    active = state.get("active") or "(chưa gán profile)"
+    live_uuid = read_account_uuid(CLAUDE_SUPPORT_DIR)
+    live_usage = format_usage_short(read_usage_stats(CLAUDE_SUPPORT_DIR))
+    running = "Đang chạy" if is_claude_running() else "Đã đóng"
+    print(f"Profile đang kích hoạt : {active}")
+    print(f"Account UUID hiện tại  : {live_uuid or '-'}")
+    print(f"Lượt sử dụng hiện tại  : {live_usage}")
+    print(f"Trạng thái Claude App  : {running}")
+    print(f"Tổng số profile đã lưu : {len(state['profiles'])}")
+    print(f"Thư mục lưu profile    : {PROFILES_DIR}")
+
+
+def cmd_add_prepare(_args: argparse.Namespace) -> None:
+    """Prepare a clean login screen for GUI-driven account addition."""
+    state = load_state()
+    quit_claude()
+    sync_active_profile_if_safe(state)
+    backup_live_session()
+    clear_live_session()
+    state["active"] = None
+    save_state(state)
+    launch_claude()
+    print("Đã mở màn hình đăng nhập Claude Desktop cho tài khoản mới.")
+
+
+def cmd_add_cancel(_args: argparse.Namespace) -> None:
+    """Restore previous session if GUI-driven account addition is cancelled."""
+    quit_claude()
+    if BACKUP_DIR.is_dir():
+        apply_session_data(BACKUP_DIR)
+    launch_claude()
+    print("Đã khôi phục phiên trước đó.")
+
+
+def cmd_note(args: argparse.Namespace) -> None:
+    state = load_state()
+    if args.name not in state["profiles"]:
+        raise SwitcherError(f"Không tìm thấy profile '{args.name}'.")
+    state["profiles"][args.name]["note"] = args.note
+    save_state(state)
+    print(f"Đã cập nhật ghi chú cho '{args.name}'.")
+
+
+def cmd_reorder(args: argparse.Namespace) -> None:
+    state = load_state()
+    order: List[str] = [p for p in state["order"] if p in state["profiles"]]
+    if args.name not in order:
+        raise SwitcherError(f"Không tìm thấy profile '{args.name}'.")
+    idx = order.index(args.name)
+    if args.direction == "up" and idx > 0:
+        order[idx - 1], order[idx] = order[idx], order[idx - 1]
+    elif args.direction == "down" and idx < len(order) - 1:
+        order[idx + 1], order[idx] = order[idx], order[idx + 1]
+    state["order"] = order
+    save_state(state)
+    print(f"Đã đổi thứ tự profile '{args.name}' ({args.direction}).")
+
+
+def cmd_gui(_args: argparse.Namespace) -> None:
+    if not GUI_APP_PATH.exists():
+        raise SwitcherError(f"Chưa tìm thấy ứng dụng GUI tại {GUI_APP_PATH}.")
+    subprocess.run(["open", str(GUI_APP_PATH)], check=True)
+
+
+def cmd_rename(args: argparse.Namespace) -> None:
+    old = args.old
+    new = validate_profile_name(args.new)
+    state = load_state()
+
+    if old not in state["profiles"]:
+        raise SwitcherError(f"Không tìm thấy profile '{old}'.")
+    if new in state["profiles"]:
+        raise SwitcherError(f"Profile '{new}' đã tồn tại.")
+
+    (PROFILES_DIR / old).rename(PROFILES_DIR / new)
+    state["profiles"][new] = state["profiles"].pop(old)
+    state["order"] = [new if p == old else p for p in state["order"]]
+    if state.get("active") == old:
+        state["active"] = new
+    save_state(state)
+    print(f"Đã đổi tên profile '{old}' -> '{new}'.")
+
+
+def cmd_remove(args: argparse.Namespace) -> None:
+    name = args.name
+    state = load_state()
+    if name not in state["profiles"]:
+        raise SwitcherError(f"Không tìm thấy profile '{name}'.")
+
+    if not args.yes:
+        ans = input(f"Xóa profile '{name}'? [y/N]: ").strip().lower()
+        if ans not in ("y", "yes"):
+            print("Đã hủy.")
+            return
+
+    profile_dir = PROFILES_DIR / name
+    if profile_dir.exists():
+        shutil.rmtree(profile_dir)
+
+    state["profiles"].pop(name, None)
+    state["order"] = [p for p in state["order"] if p != name]
+    if state.get("active") == name:
+        state["active"] = None
+    save_state(state)
+    print(f"Đã xóa profile '{name}'.")
+
+
+def cmd_restore_backup(args: argparse.Namespace) -> None:
+    if not BACKUP_DIR.is_dir():
+        raise SwitcherError("Chưa có bản backup nào.")
+    quit_claude()
+    restored = apply_session_data(BACKUP_DIR)
+    state = load_state()
+    state["active"] = None
+    save_state(state)
+    print(f"Đã khôi phục phiên từ bản backup gần nhất ({restored} mục).")
+    if not args.no_launch:
+        launch_claude()
+
+
+def cmd_interactive() -> None:
+    state = load_state()
+    order: List[str] = [p for p in state["order"] if p in state["profiles"]]
+    if not order:
+        cmd_list(argparse.Namespace())
+        return
+
+    cmd_list(argparse.Namespace())
+    print()
+    choice = input("Chọn số profile để chuyển (hoặc 'n' = kế tiếp, 'p' = trước đó, Enter = hủy): ").strip().lower()
+    if not choice:
+        return
+    if choice in ("n", "next"):
+        cmd_cycle(1)
+        return
+    if choice in ("p", "prev"):
+        cmd_cycle(-1)
+        return
+    if choice.isdigit():
+        idx = int(choice) - 1
+        if 0 <= idx < len(order):
+            switch_to_profile(order[idx])
+            return
+    if choice in state["profiles"]:
+        switch_to_profile(choice)
+        return
+    raise SwitcherError(f"Lựa chọn không hợp lệ: '{choice}'.")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="claude-switch",
+        description="Tool đổi tài khoản Claude Desktop nhanh trên macOS.",
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    p_save = sub.add_parser("save", help="Lưu tài khoản đang đăng nhập thành 1 profile")
+    p_save.add_argument("name", help="Tên profile (ví dụ: acc1, personal, work)")
+    p_save.add_argument("--note", default=None, help="Ghi chú (ví dụ: email hoặc gói Pro/Max)")
+    p_save.add_argument("--launch", action="store_true", help="Mở lại Claude Desktop sau khi lưu")
+    p_save.add_argument("--no-launch", action="store_true", help="Không tự mở lại Claude Desktop")
+
+    p_add = sub.add_parser("add", help="Đăng xuất sạch, mở Claude để đăng nhập và lưu tài khoản mới")
+    p_add.add_argument("name", help="Tên profile mới")
+    p_add.add_argument("--note", default="", help="Ghi chú (ví dụ: email)")
+    p_add.add_argument("--force", action="store_true", help="Ghi đè nếu profile đã tồn tại")
+    p_add.add_argument("--no-launch", action="store_true", help="Không tự mở lại sau khi lưu")
+
+    p_use = sub.add_parser("use", help="Chuyển sang 1 profile cụ thể")
+    p_use.add_argument("name", help="Tên profile muốn chuyển sang")
+    p_use.add_argument("--no-launch", action="store_true", help="Không tự mở lại Claude Desktop")
+
+    p_next = sub.add_parser("next", aliases=["n"], help="Đổi sang tài khoản kế tiếp (xoay vòng)")
+    p_next.add_argument("--no-launch", action="store_true", help="Không tự mở lại Claude Desktop")
+
+    p_prev = sub.add_parser("prev", aliases=["p"], help="Đổi sang tài khoản trước đó (xoay vòng)")
+    p_prev.add_argument("--no-launch", action="store_true", help="Không tự mở lại Claude Desktop")
+
+    sub.add_parser("list", aliases=["ls"], help="Xem danh sách các tài khoản đã lưu")
+    sub.add_parser("status", help="Xem trạng thái tài khoản đang dùng")
+
+    p_ren = sub.add_parser("rename", help="Đổi tên profile")
+    p_ren.add_argument("old", help="Tên cũ")
+    p_ren.add_argument("new", help="Tên mới")
+
+    p_rm = sub.add_parser("remove", aliases=["rm"], help="Xóa 1 profile đã lưu")
+    p_rm.add_argument("name", help="Tên profile cần xóa")
+    p_rm.add_argument("-y", "--yes", action="store_true", help="Không hỏi xác nhận")
+
+    p_rb = sub.add_parser("restore-backup", help="Khôi phục bản backup ngay trước lần chuyển gần nhất")
+    p_rb.add_argument("--no-launch", action="store_true", help="Không tự mở lại Claude Desktop")
+
+    p_note = sub.add_parser("note", help="Cập nhật ghi chú cho 1 profile")
+    p_note.add_argument("name", help="Tên profile")
+    p_note.add_argument("note", help="Nội dung ghi chú mới")
+
+    p_ord = sub.add_parser("reorder", help="Đổi vị trí profile trong danh sách xoay vòng")
+    p_ord.add_argument("name", help="Tên profile")
+    p_ord.add_argument("direction", choices=["up", "down"], help="Hướng di chuyển (up/down)")
+
+    sub.add_parser("gui", help="Mở ứng dụng GUI trên thanh Menu Bar macOS")
+    sub.add_parser("add-prepare", help=argparse.SUPPRESS)
+    sub.add_parser("add-cancel", help=argparse.SUPPRESS)
+
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+
+    # Shorthand: `claude-switch <profile-name>` acts like `claude-switch use <profile-name>`
+    known_cmds = {
+        "save", "add", "add-prepare", "add-cancel", "use", "next", "n",
+        "prev", "p", "list", "ls", "status", "rename", "reorder", "remove", "rm",
+        "restore-backup", "note", "gui", "-h", "--help",
+    }
+    if argv and argv[0] not in known_cmds and not argv[0].startswith("-"):
+        argv = ["use"] + argv
+
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command is None:
+            cmd_interactive()
+        elif args.command == "save":
+            cmd_save(args)
+        elif args.command == "add":
+            cmd_add(args)
+        elif args.command == "add-prepare":
+            cmd_add_prepare(args)
+        elif args.command == "add-cancel":
+            cmd_add_cancel(args)
+        elif args.command == "use":
+            cmd_use(args)
+        elif args.command in ("next", "n"):
+            cmd_cycle(1, no_launch=args.no_launch)
+        elif args.command in ("prev", "p"):
+            cmd_cycle(-1, no_launch=args.no_launch)
+        elif args.command in ("list", "ls"):
+            cmd_list(args)
+        elif args.command == "status":
+            cmd_status(args)
+        elif args.command == "rename":
+            cmd_rename(args)
+        elif args.command == "reorder":
+            cmd_reorder(args)
+        elif args.command in ("remove", "rm"):
+            cmd_remove(args)
+        elif args.command == "restore-backup":
+            cmd_restore_backup(args)
+        elif args.command == "note":
+            cmd_note(args)
+        elif args.command == "gui":
+            cmd_gui(args)
+        return 0
+    except SwitcherError as exc:
+        print(f"Lỗi: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nĐã hủy.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
