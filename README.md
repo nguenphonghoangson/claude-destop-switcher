@@ -11,8 +11,8 @@ Tool chuyển đổi nhanh nhiều tài khoản **Claude Desktop** trên macOS (
 ## Cài đặt trên máy Mac mới
 
 ```bash
-git clone <URL_REPO_CUA_BAN>
-cd claude-desktop-switcher
+git clone git@github.com:nguenphonghoangson/claude-destop-switcher.git
+cd claude-destop-switcher
 ./install.sh
 ```
 
