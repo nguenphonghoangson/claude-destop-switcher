@@ -40,6 +40,30 @@ swiftc \
 
 codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
 
-echo "==> Khởi chạy ClaudeSwitcher.app..."
-open "$APP_DIR"
-echo "Hoàn tất! Kiểm tra biểu tượng ✦ trên thanh Menu Bar macOS."
+echo "==> Cài đặt tự khởi động cùng macOS (LaunchAgent)..."
+AGENT_DIR="$HOME/Library/LaunchAgents"
+AGENT_PLIST="$AGENT_DIR/com.local.claudeswitcher.plist"
+mkdir -p "$AGENT_DIR"
+cat > "$AGENT_PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.local.claudeswitcher</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$APP_DIR/Contents/MacOS/ClaudeSwitcher</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+</dict>
+</plist>
+EOF
+
+launchctl bootout "gui/$(id -u)" "$AGENT_PLIST" 2>/dev/null || true
+launchctl bootstrap "gui/$(id -u)" "$AGENT_PLIST"
+
+echo "Hoàn tất! ClaudeSwitcher đã chạy trên Menu Bar và sẽ tự mở mỗi khi bật máy."
