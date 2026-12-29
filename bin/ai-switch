@@ -4,17 +4,19 @@ ai-switch — Multi-provider account switcher CLI for macOS.
 
 Supports:
   - claude      : Claude Desktop (~/Library/Application Support/Claude)
+  - claude-code : Claude Code CLI (~/.claude.json oauthAccount + macOS Keychain)
   - codex       : OpenAI Codex CLI & Desktop (~/.codex/auth.json + Codex App Support)
   - antigravity : Antigravity Desktop (~/Library/Application Support/Antigravity + state)
 
 Profiles are stored per-provider under ~/.ai-switcher/<provider>/
-(automatically migrates legacy ~/.claude-desktop-switcher/ on first run).
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime
+import getpass
 import hashlib
 import json
 import os
@@ -24,18 +26,20 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 SWITCHER_ROOT = Path.home() / ".ai-switcher"
 LEGACY_CLAUDE_ROOT = Path.home() / ".claude-desktop-switcher"
 GUI_APP_PATH = Path.home() / "Applications" / "AI Switcher Tool.app"
+CLAUDE_CODE_KEYCHAIN_SERVICE = "Claude Code-credentials"
+CLAUDE_CODE_JSON = Path.home() / ".claude.json"
 
 PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
 RESERVED_NAMES = {
-    "list", "ls", "next", "n", "prev", "p", "use", "save", "add",
+    "list", "ls", "next", "n", "prev", "p", "best", "use", "save", "add",
     "add-prepare", "add-cancel", "rm", "remove", "rename", "reorder",
     "status", "restore-backup", "gui", "note",
-    "claude", "codex", "antigravity",
+    "claude", "claude-code", "codex", "antigravity",
 }
 
 
@@ -52,8 +56,8 @@ class ProviderConfig:
         self,
         key: str,
         display_name: str,
-        app_name: str,
-        process_name: str,
+        app_name: Optional[str],
+        process_name: Optional[str],
         support_dir: Path,
         session_files: List[str],
         session_dirs: List[str],
@@ -66,7 +70,6 @@ class ProviderConfig:
         self.support_dir = support_dir
         self.session_files = session_files
         self.session_dirs = session_dirs
-        # Mapping of relative snapshot key -> absolute live path outside support_dir
         self.extra_files: Dict[str, Path] = extra_files or {}
 
     @property
@@ -86,6 +89,8 @@ class ProviderConfig:
         return self.root_dir / "state.json"
 
     def app_installed(self) -> bool:
+        if not self.app_name:
+            return False
         return (
             Path(f"/Applications/{self.app_name}.app").exists()
             or (Path.home() / "Applications" / f"{self.app_name}.app").exists()
@@ -124,6 +129,15 @@ PROVIDERS: Dict[str, ProviderConfig] = {
             "IndexedDB",
             "WebStorage",
         ],
+    ),
+    "claude-code": ProviderConfig(
+        key="claude-code",
+        display_name="Claude Code",
+        app_name=None,
+        process_name=None,
+        support_dir=Path.home() / ".claude",
+        session_files=[],
+        session_dirs=[],
     ),
     "codex": ProviderConfig(
         key="codex",
@@ -253,7 +267,67 @@ def now_iso() -> str:
 
 
 # ---------------------------------------------------------------------------
-# Identity & Usage Extraction per Provider
+# Claude Code Keychain & ~/.claude.json Helpers
+# ---------------------------------------------------------------------------
+
+def read_claude_code_oauth_account() -> Optional[Dict[str, Any]]:
+    if not CLAUDE_CODE_JSON.is_file():
+        return None
+    try:
+        data = json.loads(CLAUDE_CODE_JSON.read_text(encoding="utf-8"))
+        oa = data.get("oauthAccount")
+        return oa if isinstance(oa, dict) else None
+    except Exception:
+        return None
+
+
+def write_claude_code_oauth_account(oauth_account: Optional[Dict[str, Any]]) -> None:
+    data: Dict[str, Any] = {}
+    if CLAUDE_CODE_JSON.is_file():
+        try:
+            data = json.loads(CLAUDE_CODE_JSON.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+    if oauth_account is None:
+        data.pop("oauthAccount", None)
+    else:
+        data["oauthAccount"] = oauth_account
+    tmp = CLAUDE_CODE_JSON.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(CLAUDE_CODE_JSON)
+
+
+def read_claude_code_keychain() -> Optional[str]:
+    user = getpass.getuser()
+    res = subprocess.run(
+        ["security", "find-generic-password", "-s", CLAUDE_CODE_KEYCHAIN_SERVICE, "-a", user, "-w"],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        return None
+    val = res.stdout.strip()
+    return val if val else None
+
+
+def write_claude_code_keychain(secret: Optional[str]) -> None:
+    user = getpass.getuser()
+    if secret is None:
+        subprocess.run(
+            ["security", "delete-generic-password", "-s", CLAUDE_CODE_KEYCHAIN_SERVICE, "-a", user],
+            capture_output=True,
+        )
+        return
+    subprocess.run(
+        ["security", "add-generic-password", "-U", "-s", CLAUDE_CODE_KEYCHAIN_SERVICE, "-a", user, "-w", secret],
+        capture_output=True,
+        check=False,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Identity, Metadata & Usage Extraction per Provider
 # ---------------------------------------------------------------------------
 
 def read_claude_account_info(base_dir: Path) -> Dict[str, Optional[str]]:
@@ -295,22 +369,36 @@ def read_claude_usage(base_dir: Path) -> Optional[Dict[str, Any]]:
         return None
 
 
-def read_codex_account_id(auth_path: Path) -> Optional[str]:
+def decode_codex_jwt_meta(auth_path: Path) -> Dict[str, Optional[str]]:
+    """Extract non-sensitive email and plan type from Codex auth.json JWT payload."""
+    out: Dict[str, Optional[str]] = {"account_id": None, "email": None, "plan": None}
     if not auth_path.is_file():
-        return None
+        return out
     try:
         data = json.loads(auth_path.read_text(encoding="utf-8"))
         tokens = data.get("tokens") or {}
         acc = tokens.get("account_id")
         if acc:
-            return str(acc)
-        api_key = data.get("OPENAI_API_KEY")
-        if api_key:
-            return "apikey-" + hashlib.sha256(str(api_key).encode()).hexdigest()[:8]
-        mode = data.get("auth_mode")
-        return str(mode) if mode else None
+            out["account_id"] = str(acc)
+        elif data.get("OPENAI_API_KEY"):
+            out["account_id"] = "apikey-" + hashlib.sha256(str(data["OPENAI_API_KEY"]).encode()).hexdigest()[:8]
+            out["plan"] = "API Key"
+        elif data.get("auth_mode"):
+            out["account_id"] = str(data["auth_mode"])
+
+        id_tok = tokens.get("id_token") or ""
+        if isinstance(id_tok, str) and id_tok.count(".") == 2:
+            b64 = id_tok.split(".")[1]
+            b64 += "=" * (-len(b64) % 4)
+            payload = json.loads(base64.urlsafe_b64decode(b64).decode("utf-8", errors="ignore"))
+            if payload.get("email"):
+                out["email"] = str(payload["email"])
+            auth_claim = payload.get("https://api.openai.com/auth")
+            if isinstance(auth_claim, dict) and auth_claim.get("chatgpt_plan_type"):
+                out["plan"] = str(auth_claim["chatgpt_plan_type"]).capitalize()
     except Exception:
-        return None
+        pass
+    return out
 
 
 def read_antigravity_scope(scope_path: Path) -> Optional[str]:
@@ -326,11 +414,29 @@ def read_antigravity_scope(scope_path: Path) -> Optional[str]:
 def read_live_account_id(p: ProviderConfig) -> Optional[str]:
     if p.key == "claude":
         return read_claude_account_info(p.support_dir)["account_uuid"]
+    if p.key == "claude-code":
+        oa = read_claude_code_oauth_account()
+        if oa and oa.get("accountUuid"):
+            return str(oa["accountUuid"])
+        return "keychain" if read_claude_code_keychain() else None
     if p.key == "codex":
-        return read_codex_account_id(p.extra_files["_extra_codex_auth.json"])
+        return decode_codex_jwt_meta(p.extra_files["_extra_codex_auth.json"])["account_id"]
     if p.key == "antigravity":
         return read_antigravity_scope(p.support_dir / "credential-user-scope")
     return None
+
+
+def read_live_auto_note(p: ProviderConfig) -> str:
+    if p.key == "codex":
+        meta = decode_codex_jwt_meta(p.extra_files["_extra_codex_auth.json"])
+        parts = [x for x in (meta.get("email"), meta.get("plan")) if x]
+        return " · ".join(parts)
+    if p.key == "claude-code":
+        oa = read_claude_code_oauth_account()
+        if oa:
+            parts = [x for x in (oa.get("emailAddress"), oa.get("organizationName")) if x]
+            return " · ".join(parts)
+    return ""
 
 
 def format_usage_short(usage: Optional[Dict[str, Any]]) -> str:
@@ -343,17 +449,30 @@ def format_usage_short(usage: Optional[Dict[str, Any]]) -> str:
     return f"5h:{fh_s} 7d:{sd_s}"
 
 
+def claude_usage_score(usage: Optional[Dict[str, Any]]) -> int:
+    if not usage:
+        return 5000
+    fh = usage.get("fh") or 0
+    sd = usage.get("sd") or 0
+    ts = usage.get("t")
+    if ts and fh > 0 and (time.time() - (ts / 1000.0)) > 5 * 3600:
+        fh = 0
+    return int(fh) * 100 + int(sd)
+
+
 # ---------------------------------------------------------------------------
 # Process Control
 # ---------------------------------------------------------------------------
 
 def is_app_running(p: ProviderConfig) -> bool:
+    if not p.process_name:
+        return False
     res = subprocess.run(["pgrep", "-x", p.process_name], capture_output=True)
     return res.returncode == 0
 
 
 def quit_app(p: ProviderConfig, timeout: float = 10.0) -> bool:
-    if not is_app_running(p):
+    if not p.process_name or not p.app_name or not is_app_running(p):
         return False
 
     print(f"Đang đóng {p.display_name}...")
@@ -385,7 +504,7 @@ def quit_app(p: ProviderConfig, timeout: float = 10.0) -> bool:
 
 
 def launch_app(p: ProviderConfig) -> None:
-    if not p.app_installed():
+    if not p.app_name or not p.app_installed():
         return
     print(f"Đang mở lại {p.display_name}...")
     res = subprocess.run(["open", "-a", p.app_name], capture_output=True, text=True)
@@ -407,6 +526,21 @@ def snapshot_live_to(p: ProviderConfig, dst: Path) -> int:
     dst.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     copied = 0
+    if p.key == "claude-code":
+        oa = read_claude_code_oauth_account()
+        if oa is not None:
+            f = dst / "oauth_account.json"
+            f.write_text(json.dumps(oa, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.chmod(f, 0o600)
+            copied += 1
+        kc = read_claude_code_keychain()
+        if kc is not None:
+            f = dst / "keychain_credentials.txt"
+            f.write_text(kc, encoding="utf-8")
+            os.chmod(f, 0o600)
+            copied += 1
+        return copied
+
     if p.support_dir.is_dir():
         for fname in p.session_files:
             src_file = p.support_dir / fname
@@ -428,6 +562,11 @@ def snapshot_live_to(p: ProviderConfig, dst: Path) -> int:
 
 
 def clear_live_session(p: ProviderConfig) -> None:
+    if p.key == "claude-code":
+        write_claude_code_oauth_account(None)
+        write_claude_code_keychain(None)
+        return
+
     if p.support_dir.is_dir():
         for fname in p.session_files:
             target = p.support_dir / fname
@@ -446,6 +585,17 @@ def clear_live_session(p: ProviderConfig) -> None:
 def apply_snapshot_to_live(p: ProviderConfig, profile_dir: Path) -> int:
     clear_live_session(p)
     restored = 0
+
+    if p.key == "claude-code":
+        oa_file = profile_dir / "oauth_account.json"
+        if oa_file.is_file():
+            write_claude_code_oauth_account(json.loads(oa_file.read_text(encoding="utf-8")))
+            restored += 1
+        kc_file = profile_dir / "keychain_credentials.txt"
+        if kc_file.is_file():
+            write_claude_code_keychain(kc_file.read_text(encoding="utf-8").strip())
+            restored += 1
+        return restored
 
     has_support_items = any((profile_dir / f).exists() for f in p.session_files + p.session_dirs)
     if has_support_items:
@@ -493,7 +643,6 @@ def sync_active_if_safe(p: ProviderConfig, state: Dict[str, Any]) -> None:
     if not live_id:
         return
     if recorded_id and recorded_id != live_id:
-        print(f"Cảnh báo: Tài khoản đang đăng nhập khác với profile '{active}'. Giữ nguyên bản lưu của '{active}'.")
         return
 
     snapshot_live_to(p, profile_dir)
@@ -511,6 +660,7 @@ def cmd_save(p: ProviderConfig, args: argparse.Namespace) -> None:
     was_running = quit_app(p)
 
     live_id = read_live_account_id(p)
+    auto_note = read_live_auto_note(p)
     profile_dir = p.profiles_dir / name
     count = snapshot_live_to(p, profile_dir)
     if count == 0:
@@ -523,6 +673,8 @@ def cmd_save(p: ProviderConfig, args: argparse.Namespace) -> None:
     meta["account_uuid"] = live_id
     if args.note is not None:
         meta["note"] = args.note
+    elif not meta.get("note") and auto_note:
+        meta["note"] = auto_note
 
     state["profiles"][name] = meta
     if name not in state["order"]:
@@ -544,7 +696,9 @@ def cmd_add_prepare(p: ProviderConfig) -> None:
     state["active"] = None
     save_state(p, state)
     launch_app(p)
-    if p.key == "codex" and not p.app_installed():
+    if p.key == "claude-code":
+        print("[claude-code] Đã xóa phiên hiện tại. Hãy chạy `claude` trên terminal để đăng nhập tài khoản mới.")
+    elif p.key == "codex" and not p.app_installed():
         print("[codex] Đã xóa auth hiện tại. Hãy chạy `codex login` rồi lưu profile.")
     else:
         print(f"[{p.key}] Đã mở màn hình đăng nhập {p.display_name} cho tài khoản mới.")
@@ -566,10 +720,12 @@ def cmd_add(p: ProviderConfig, args: argparse.Namespace) -> None:
 
     cmd_add_prepare(p)
     print()
-    if p.key == "codex" and not p.app_installed():
-        print(f"==> Hãy mở terminal khác chạy `codex login` cho tài khoản '{name}'.")
+    if p.key == "claude-code":
+        print(f"==> Mở terminal khác chạy `claude` để đăng nhập tài khoản '{name}'.")
+    elif p.key == "codex" and not p.app_installed():
+        print(f"==> Mở terminal khác chạy `codex login` cho tài khoản '{name}'.")
     else:
-        print(f"==> Hãy đăng nhập tài khoản '{name}' trên {p.display_name}.")
+        print(f"==> Đăng nhập tài khoản '{name}' trên {p.display_name}.")
     try:
         input("==> Đăng nhập xong nhấn [Enter] để lưu (Ctrl+C để hủy)...")
     except KeyboardInterrupt:
@@ -579,6 +735,7 @@ def cmd_add(p: ProviderConfig, args: argparse.Namespace) -> None:
 
     quit_app(p)
     live_id = read_live_account_id(p)
+    auto_note = read_live_auto_note(p)
     count = snapshot_live_to(p, p.profiles_dir / name)
     state = load_state(p)
     state["profiles"][name] = {
@@ -586,7 +743,7 @@ def cmd_add(p: ProviderConfig, args: argparse.Namespace) -> None:
         "last_saved": now_iso(),
         "last_used": now_iso(),
         "account_uuid": live_id,
-        "note": args.note or "",
+        "note": args.note or auto_note,
     }
     if name not in state["order"]:
         state["order"].append(name)
@@ -635,6 +792,19 @@ def cmd_cycle(p: ProviderConfig, step: int, no_launch: bool = False) -> None:
     switch_to(p, order[idx], no_launch=no_launch)
 
 
+def cmd_best(p: ProviderConfig, no_launch: bool = False) -> None:
+    state = load_state(p)
+    active = state.get("active")
+    candidates = [x for x in state["order"] if x in state["profiles"] and x != active]
+    if not candidates:
+        raise SwitcherError(f"[{p.key}] Cần ít nhất 2 profile để chọn tài khoản tốt nhất.")
+    if p.key != "claude":
+        switch_to(p, candidates[0], no_launch=no_launch)
+        return
+    best_name = min(candidates, key=lambda n: claude_usage_score(read_claude_usage(p.profiles_dir / n)))
+    switch_to(p, best_name, no_launch=no_launch)
+
+
 def cmd_list(p: ProviderConfig) -> None:
     state = load_state(p)
     order: List[str] = [x for x in state["order"] if x in state["profiles"]]
@@ -663,12 +833,16 @@ def cmd_status(p: ProviderConfig) -> None:
     state = load_state(p)
     active = state.get("active") or "-"
     live_id = read_live_account_id(p)
-    running = "Đang chạy" if is_app_running(p) else "Đã đóng"
-    usage = ""
+    running = "Đang chạy" if is_app_running(p) else ("CLI" if not p.app_name else "Đã đóng")
+    extra = ""
     if p.key == "claude":
         u = read_claude_usage(p.support_dir)
-        usage = f" | {format_usage_short(u)}"
-    print(f"[{p.key:<11}] active={active:<14} live={(live_id[:10] if live_id else '-'):<10} app={running:<9} saved={len(state['profiles'])}{usage}")
+        extra = f" | {format_usage_short(u)}"
+    elif p.key in ("codex", "claude-code"):
+        auto = read_live_auto_note(p)
+        if auto:
+            extra = f" | {auto}"
+    print(f"[{p.key:<11}] active={active:<14} live={(live_id[:10] if live_id else '-'):<10} app={running:<9} saved={len(state['profiles'])}{extra}")
 
 
 def cmd_rename(p: ProviderConfig, old: str, new: str) -> None:
@@ -742,7 +916,7 @@ def cmd_gui() -> None:
 # ---------------------------------------------------------------------------
 
 def build_action_parser(prog: str) -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog=prog, description="AI Switcher Tool CLI (Claude, Codex, Antigravity)")
+    parser = argparse.ArgumentParser(prog=prog, description="AI Switcher Tool CLI")
     sub = parser.add_subparsers(dest="command")
 
     p_save = sub.add_parser("save", help="Lưu tài khoản đang đăng nhập")
@@ -766,6 +940,9 @@ def build_action_parser(prog: str) -> argparse.ArgumentParser:
 
     p_prev = sub.add_parser("prev", aliases=["p"], help="Đổi sang tài khoản trước đó")
     p_prev.add_argument("--no-launch", action="store_true")
+
+    p_best = sub.add_parser("best", help="Đổi sang tài khoản còn nhiều lượt nhất")
+    p_best.add_argument("--no-launch", action="store_true")
 
     sub.add_parser("list", aliases=["ls"], help="Xem danh sách profile")
     sub.add_parser("status", help="Xem trạng thái hiện tại")
@@ -797,30 +974,28 @@ def main(argv: Optional[List[str]] = None) -> int:
     prog_name = Path(sys.argv[0]).name
     argv = list(sys.argv[1:] if argv is None else argv)
 
-    # Top-level global commands when invoked as `ai-switch`
     if prog_name != "claude-switch":
         if not argv or argv[0] in ("-h", "--help"):
-            print("AI Switcher Tool CLI — Đổi nhanh tài khoản Claude, Codex, Antigravity")
+            print("AI Switcher Tool CLI — Đổi nhanh tài khoản Claude, Claude Code, Codex, Antigravity")
             print()
             print("Cách dùng:")
-            print("  ai-switch <claude|codex|antigravity> <list|use|next|save|add|rename|note|remove|status>")
-            print("  ai-switch status          # Xem trạng thái cả 3 công cụ")
+            print("  ai-switch <claude|claude-code|codex|antigravity> <list|use|next|best|save|add|rename|note|remove|status>")
+            print("  ai-switch status          # Xem trạng thái tất cả công cụ")
             print("  ai-switch list            # Xem tất cả profile đã lưu")
-            print("  ai-switch gui             # Mở ứng dụng AI Switcher Tool trên Menu Bar")
+            print("  ai-switch gui             # Mở AI Switcher Tool trên Menu Bar")
             return 0
         if argv[0] == "gui":
             cmd_gui()
             return 0
         if argv[0] == "status" and len(argv) == 1:
-            for key in ("claude", "codex", "antigravity"):
+            for key in ("claude", "claude-code", "codex", "antigravity"):
                 cmd_status(PROVIDERS[key])
             return 0
         if argv[0] in ("list", "ls") and len(argv) == 1:
-            for key in ("claude", "codex", "antigravity"):
+            for key in ("claude", "claude-code", "codex", "antigravity"):
                 cmd_list(PROVIDERS[key])
             return 0
 
-    # Determine provider
     if prog_name == "claude-switch":
         provider_key = "claude"
     elif argv and argv[0] in PROVIDERS:
@@ -832,7 +1007,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     known_cmds = {
         "save", "add", "add-prepare", "add-cancel", "use", "next", "n",
-        "prev", "p", "list", "ls", "status", "rename", "reorder", "remove", "rm",
+        "prev", "p", "best", "list", "ls", "status", "rename", "reorder", "remove", "rm",
         "note", "gui", "-h", "--help",
     }
     if argv and argv[0] not in known_cmds and not argv[0].startswith("-"):
@@ -858,6 +1033,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             cmd_cycle(provider, 1, no_launch=args.no_launch)
         elif args.command in ("prev", "p"):
             cmd_cycle(provider, -1, no_launch=args.no_launch)
+        elif args.command == "best":
+            cmd_best(provider, no_launch=args.no_launch)
         elif args.command in ("list", "ls"):
             cmd_list(provider)
         elif args.command == "status":

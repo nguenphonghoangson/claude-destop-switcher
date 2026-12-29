@@ -53,7 +53,9 @@ swiftc \
 
 codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
 
-# Trigger automatic migration of legacy Claude profiles before launching
+# Trigger automatic migration of legacy Claude profiles & save repo path for 1-click Git update
+mkdir -p "$HOME/.ai-switcher"
+printf "%s\n" "$REPO_DIR" > "$HOME/.ai-switcher/repo_path"
 "$BIN_DIR/ai-switch" status >/dev/null 2>&1 || true
 
 echo "==> Cài đặt tự khởi động cùng macOS (LaunchAgent)..."

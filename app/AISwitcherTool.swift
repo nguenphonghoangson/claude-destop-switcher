@@ -5,21 +5,24 @@ import Foundation
 // MARK: - Provider Definitions
 
 enum AIProvider: String, CaseIterable {
-    case claude
-    case codex
-    case antigravity
+    case claude = "claude"
+    case claudeCode = "claude-code"
+    case codex = "codex"
+    case antigravity = "antigravity"
 
     var displayName: String {
         switch self {
         case .claude: return "Claude"
+        case .claudeCode: return "Claude Code"
         case .codex: return "Codex"
         case .antigravity: return "Antigravity"
         }
     }
 
-    var appName: String {
+    var appName: String? {
         switch self {
         case .claude: return "Claude"
+        case .claudeCode: return nil
         case .codex: return "Codex"
         case .antigravity: return "Antigravity"
         }
@@ -29,6 +32,8 @@ enum AIProvider: String, CaseIterable {
         switch self {
         case .claude:
             return home.appendingPathComponent("Library/Application Support/Claude")
+        case .claudeCode:
+            return home.appendingPathComponent(".claude")
         case .codex:
             return home.appendingPathComponent("Library/Application Support/Codex/Default")
         case .antigravity:
@@ -37,9 +42,24 @@ enum AIProvider: String, CaseIterable {
     }
 
     func isAppInstalled(home: URL) -> Bool {
+        guard let appName else { return false }
         let fm = FileManager.default
         return fm.fileExists(atPath: "/Applications/\(appName).app")
             || fm.fileExists(atPath: home.appendingPathComponent("Applications/\(appName).app").path)
+    }
+}
+
+enum MenuBarStyle: String, CaseIterable {
+    case full = "full"       // ✦ binhnx 7%/15%
+    case usage = "usage"     // ✦ 7%/15%
+    case iconOnly = "icon"   // ✦
+
+    var title: String {
+        switch self {
+        case .full: return "Tên + Lượt dùng"
+        case .usage: return "Chỉ lượt dùng"
+        case .iconOnly: return "Chỉ icon"
+        }
     }
 }
 
@@ -55,6 +75,10 @@ struct UsageStats {
         return Date().timeIntervalSince(Date(timeIntervalSince1970: ms / 1000.0)) > 5 * 3600
     }
 
+    var effectiveFh: Int { isFiveHourReset ? 0 : (fh ?? 0) }
+    var effectiveSd: Int { sd ?? 0 }
+    var score: Int { effectiveFh * 100 + effectiveSd }
+
     var compactText: String {
         let fhStr = fh.map { "\($0)%" } ?? "--"
         let sdStr = sd.map { "\($0)%" } ?? "--"
@@ -67,6 +91,7 @@ struct ProfileItem {
     let provider: AIProvider
     let name: String
     let note: String
+    let autoMeta: String
     let accountId: String?
     let isActive: Bool
     let usage: UsageStats?
@@ -78,9 +103,16 @@ struct ProviderSnapshot {
     let activeName: String?
     let liveAccountId: String?
     let liveUsage: UsageStats?
+    let liveAutoMeta: String
 
     var activeProfile: ProfileItem? {
         profiles.first(where: { $0.isActive })
+    }
+
+    var bestAlternative: ProfileItem? {
+        profiles
+            .filter { !$0.isActive }
+            .min { ($0.usage?.score ?? 5000) < ($1.usage?.score ?? 5000) }
     }
 
     var liveIsUnsaved: Bool {
@@ -127,6 +159,16 @@ struct ClaudeConfigFile: Decodable {
     let lastActiveOrgUuid: String?
 }
 
+struct ClaudeCodeJsonFile: Decodable {
+    let oauthAccount: ClaudeCodeOAuthAccount?
+}
+
+struct ClaudeCodeOAuthAccount: Decodable {
+    let accountUuid: String?
+    let emailAddress: String?
+    let organizationName: String?
+}
+
 struct CodexAuthFile: Decodable {
     let auth_mode: String?
     let OPENAI_API_KEY: String?
@@ -135,6 +177,7 @@ struct CodexAuthFile: Decodable {
 
 struct CodexTokens: Decodable {
     let account_id: String?
+    let id_token: String?
 }
 
 struct ActionPayload {
@@ -149,6 +192,7 @@ final class MultiSwitcherStore {
     let home: URL
     let rootDir: URL
     let cliPath: String
+    let repoPathFile: URL
 
     var snapshots: [AIProvider: ProviderSnapshot] = [:]
     var isBusy: Bool = false
@@ -158,6 +202,13 @@ final class MultiSwitcherStore {
         self.home = fm.homeDirectoryForCurrentUser
         self.rootDir = home.appendingPathComponent(".ai-switcher")
         self.cliPath = home.appendingPathComponent(".local/bin/ai-switch").path
+        self.repoPathFile = rootDir.appendingPathComponent("repo_path")
+    }
+
+    var savedRepoPath: String? {
+        guard let raw = try? String(contentsOf: repoPathFile, encoding: .utf8) else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return fm.fileExists(atPath: trimmed) ? trimmed : nil
     }
 
     func refreshAll() {
@@ -171,7 +222,7 @@ final class MultiSwitcherStore {
         let profilesDir = pRoot.appendingPathComponent("profiles")
         let stateFile = pRoot.appendingPathComponent("state.json")
 
-        let liveId = readLiveAccountId(for: provider)
+        let (liveId, liveMeta) = readLiveIdentity(for: provider)
         let liveUsage: UsageStats? = (provider == .claude)
             ? readClaudeUsage(in: provider.supportDir(home: home))
             : nil
@@ -188,16 +239,31 @@ final class MultiSwitcherStore {
                 guard let meta = metaMap[name] else { continue }
                 let isActive = (name == activeName) && (liveId != nil)
                 let pDir = profilesDir.appendingPathComponent(name)
+
                 var usage: UsageStats? = nil
+                var autoMeta = ""
                 if provider == .claude {
                     let readDir = isActive ? provider.supportDir(home: home) : pDir
                     usage = readClaudeUsage(in: readDir) ?? (isActive ? readClaudeUsage(in: pDir) : nil)
+                } else if provider == .codex {
+                    let authUrl = isActive
+                        ? home.appendingPathComponent(".codex/auth.json")
+                        : pDir.appendingPathComponent("_extra_codex_auth.json")
+                    autoMeta = decodeCodexMeta(from: authUrl).display
+                } else if provider == .claudeCode {
+                    if isActive {
+                        autoMeta = liveMeta
+                    } else if let oa = readClaudeCodeOAuth(from: pDir.appendingPathComponent("oauth_account.json")) {
+                        autoMeta = [oa.emailAddress, oa.organizationName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+                    }
                 }
+
                 list.append(
                     ProfileItem(
                         provider: provider,
                         name: name,
                         note: meta.note ?? "",
+                        autoMeta: autoMeta,
                         accountId: meta.account_uuid,
                         isActive: isActive,
                         usage: usage
@@ -211,32 +277,74 @@ final class MultiSwitcherStore {
             profiles: list,
             activeName: activeName,
             liveAccountId: liveId,
-            liveUsage: liveUsage
+            liveUsage: liveUsage,
+            liveAutoMeta: liveMeta
         )
     }
 
-    private func readLiveAccountId(for provider: AIProvider) -> String? {
+    private func readLiveIdentity(for provider: AIProvider) -> (id: String?, meta: String) {
         switch provider {
         case .claude:
             let cfgUrl = provider.supportDir(home: home).appendingPathComponent("config.json")
             guard let data = try? Data(contentsOf: cfgUrl),
-                  let cfg = try? JSONDecoder().decode(ClaudeConfigFile.self, from: data) else { return nil }
-            return cfg.lastKnownAccountUuid
+                  let cfg = try? JSONDecoder().decode(ClaudeConfigFile.self, from: data) else { return (nil, "") }
+            return (cfg.lastKnownAccountUuid, "")
+
+        case .claudeCode:
+            let url = home.appendingPathComponent(".claude.json")
+            guard let data = try? Data(contentsOf: url),
+                  let parsed = try? JSONDecoder().decode(ClaudeCodeJsonFile.self, from: data),
+                  let oa = parsed.oauthAccount else { return (nil, "") }
+            let meta = [oa.emailAddress, oa.organizationName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+            return (oa.accountUuid, meta)
 
         case .codex:
             let authUrl = home.appendingPathComponent(".codex/auth.json")
-            guard let data = try? Data(contentsOf: authUrl),
-                  let auth = try? JSONDecoder().decode(CodexAuthFile.self, from: data) else { return nil }
-            if let acc = auth.tokens?.account_id, !acc.isEmpty { return acc }
-            if let key = auth.OPENAI_API_KEY, !key.isEmpty { return "apikey" }
-            return auth.auth_mode
+            let info = decodeCodexMeta(from: authUrl)
+            return (info.accountId, info.display)
 
         case .antigravity:
             let scopeUrl = provider.supportDir(home: home).appendingPathComponent("credential-user-scope")
-            guard let text = try? String(contentsOf: scopeUrl, encoding: .utf8) else { return nil }
+            guard let text = try? String(contentsOf: scopeUrl, encoding: .utf8) else { return (nil, "") }
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : trimmed
+            return (trimmed.isEmpty ? nil : trimmed, "")
         }
+    }
+
+    private func readClaudeCodeOAuth(from url: URL) -> ClaudeCodeOAuthAccount? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(ClaudeCodeOAuthAccount.self, from: data)
+    }
+
+    private func decodeCodexMeta(from authUrl: URL) -> (accountId: String?, display: String) {
+        guard let data = try? Data(contentsOf: authUrl),
+              let auth = try? JSONDecoder().decode(CodexAuthFile.self, from: data) else { return (nil, "") }
+
+        let accId = auth.tokens?.account_id ?? (auth.OPENAI_API_KEY != nil ? "apikey" : auth.auth_mode)
+        var email: String? = nil
+        var plan: String? = (auth.OPENAI_API_KEY != nil && auth.tokens?.id_token == nil) ? "API Key" : nil
+
+        if let jwt = auth.tokens?.id_token {
+            let parts = jwt.split(separator: ".")
+            if parts.count == 3 {
+                var b64 = String(parts[1])
+                    .replacingOccurrences(of: "-", with: "+")
+                    .replacingOccurrences(of: "_", with: "/")
+                let pad = (4 - b64.count % 4) % 4
+                if pad > 0 { b64 += String(repeating: "=", count: pad) }
+                if let payloadData = Data(base64Encoded: b64),
+                   let obj = try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any] {
+                    if let e = obj["email"] as? String { email = e }
+                    if let authClaim = obj["https://api.openai.com/auth"] as? [String: Any],
+                       let p = authClaim["chatgpt_plan_type"] as? String {
+                        plan = p.capitalized
+                    }
+                }
+            }
+        }
+
+        let display = [email, plan].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        return (accId, display)
     }
 
     private func readClaudeUsage(in dir: URL) -> UsageStats? {
@@ -319,7 +427,7 @@ final class GlobalHotKey {
     }
 }
 
-// MARK: - AppDelegate (Clean, Flat, Effortless EVKey-style Menu)
+// MARK: - AppDelegate
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -328,6 +436,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let store = MultiSwitcherStore()
     private let hotKey = GlobalHotKey()
     private var timer: Timer?
+
+    private let defaults = UserDefaults.standard
+    private let styleKey = "menuBarStyle"
+    private let alertKey = "usageAlertEnabled"
+    private var lastAlertSignature: String = ""
+
+    private var menuBarStyle: MenuBarStyle {
+        get { MenuBarStyle(rawValue: defaults.string(forKey: styleKey) ?? "full") ?? .full }
+        set { defaults.set(newValue.rawValue, forKey: styleKey) }
+    }
+
+    private var usageAlertEnabled: Bool {
+        get { defaults.object(forKey: alertKey) as? Bool ?? true }
+        set { defaults.set(newValue, forKey: alertKey) }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -352,6 +475,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         timer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.refreshAndUpdateBar()
+                self?.checkHighUsageAlert()
             }
         }
     }
@@ -364,23 +488,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        if let claude = store.snapshots[.claude], let active = claude.activeProfile {
-            var text = active.name
-            if let u = active.usage {
+        switch menuBarStyle {
+        case .iconOnly:
+            btn.title = ""
+        case .usage:
+            if let u = store.snapshots[.claude]?.activeProfile?.usage ?? store.snapshots[.claude]?.liveUsage {
                 let fh = u.fh.map { "\($0)%" } ?? "-"
                 let sd = u.sd.map { "\($0)%" } ?? "-"
-                text += " \(fh)/\(sd)"
+                btn.title = " \(fh)/\(sd)"
+            } else {
+                btn.title = ""
             }
-            btn.title = " " + text
-            return
+        case .full:
+            if let claude = store.snapshots[.claude], let active = claude.activeProfile {
+                var text = active.name
+                if let u = active.usage {
+                    let fh = u.fh.map { "\($0)%" } ?? "-"
+                    let sd = u.sd.map { "\($0)%" } ?? "-"
+                    text += " \(fh)/\(sd)"
+                }
+                btn.title = " " + text
+            } else if let u = store.snapshots[.claude]?.liveUsage {
+                let fh = u.fh.map { "\($0)%" } ?? "-"
+                let sd = u.sd.map { "\($0)%" } ?? "-"
+                btn.title = " \(fh)/\(sd)"
+            } else {
+                btn.title = " AI"
+            }
         }
-        if let u = store.snapshots[.claude]?.liveUsage {
-            let fh = u.fh.map { "\($0)%" } ?? "-"
-            let sd = u.sd.map { "\($0)%" } ?? "-"
-            btn.title = " \(fh)/\(sd)"
-            return
+    }
+
+    private func checkHighUsageAlert() {
+        guard usageAlertEnabled,
+              let snap = store.snapshots[.claude],
+              let active = snap.activeProfile,
+              let u = active.usage else { return }
+
+        let fh = u.effectiveFh
+        let sd = u.effectiveSd
+        guard fh >= 85 || sd >= 90 else { return }
+
+        let sig = "\(active.name)-\(fh >= 85 ? "fh" : "")-\(sd >= 90 ? "sd" : "")"
+        guard sig != lastAlertSignature else { return }
+        lastAlertSignature = sig
+
+        let suggestion: String
+        if let best = snap.bestAlternative {
+            let bUsage = best.usage.map { " (\($0.compactText))" } ?? ""
+            suggestion = "Gợi ý chuyển sang '\(best.name)'\(bUsage)."
+        } else {
+            suggestion = "Hãy thêm hoặc chuyển sang tài khoản khác."
         }
-        btn.title = " AI"
+
+        let body = "Tài khoản '\(active.name)' đã dùng \(u.compactText). \(suggestion)"
+        let escaped = body.replacingOccurrences(of: "\"", with: "\\\"")
+        let script = "display notification \"\(escaped)\" with title \"AI Switcher Tool\" subtitle \"Claude sắp hết lượt\""
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", script]
+        try? p.run()
     }
 
     // MARK: - 100% Symmetrical EVKey-Style Menu
@@ -397,12 +563,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        // All 3 tools use the EXACT same row + submenu structure
+        // All 4 AI tools share the exact same symmetrical row & submenu
         for provider in AIProvider.allCases {
             menu.addItem(makeProviderRowItem(provider))
         }
 
         menu.addItem(NSMenuItem.separator())
+
+        // Settings submenu
+        menu.addItem(makeSettingsItem())
 
         let refreshItem = NSMenuItem(title: "Làm mới", action: #selector(actionRefresh), keyEquivalent: "r")
         refreshItem.target = self
@@ -415,6 +584,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(quitItem)
     }
 
+    private func makeSettingsItem() -> NSMenuItem {
+        let host = NSMenuItem(title: "Tùy chọn", action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        sub.autoenablesItems = false
+
+        // Menu Bar style selector
+        let styleHost = NSMenuItem(title: "Hiển thị Menu Bar", action: nil, keyEquivalent: "")
+        let styleSub = NSMenu()
+        for style in MenuBarStyle.allCases {
+            let it = NSMenuItem(title: style.title, action: #selector(actionSetMenuBarStyle(_:)), keyEquivalent: "")
+            it.state = (style == menuBarStyle) ? .on : .off
+            it.representedObject = style.rawValue
+            it.target = self
+            styleSub.addItem(it)
+        }
+        styleHost.submenu = styleSub
+        sub.addItem(styleHost)
+
+        // High-usage alert toggle
+        let alertIt = NSMenuItem(title: "Cảnh báo khi sắp hết lượt (≥85%)", action: #selector(actionToggleAlert), keyEquivalent: "")
+        alertIt.state = usageAlertEnabled ? .on : .off
+        alertIt.target = self
+        sub.addItem(alertIt)
+
+        if store.savedRepoPath != nil {
+            sub.addItem(NSMenuItem.separator())
+            let updateIt = NSMenuItem(title: "Cập nhật từ Git ...", action: #selector(actionUpdateFromGit), keyEquivalent: "")
+            updateIt.target = self
+            sub.addItem(updateIt)
+        }
+
+        host.submenu = sub
+        return host
+    }
+
     private func makeProfileMenuItem(_ profile: ProfileItem, shortcutIndex: Int? = nil) -> NSMenuItem {
         let title = NSMutableAttributedString(
             string: profile.name,
@@ -422,7 +626,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         var meta: [String] = []
         if let u = profile.usage { meta.append(u.compactText) }
-        if !profile.note.isEmpty { meta.append(profile.note) }
+        let labelNote = !profile.note.isEmpty ? profile.note : profile.autoMeta
+        if !labelNote.isEmpty { meta.append(labelNote) }
+
         if !meta.isEmpty {
             title.append(
                 NSAttributedString(
@@ -457,13 +663,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else if snap?.liveIsUnsaved == true {
             if let u = snap?.liveUsage {
                 statusText = "chưa lưu · \(u.compactText)"
+            } else if let m = snap?.liveAutoMeta, !m.isEmpty {
+                statusText = "chưa lưu · \(m)"
             } else {
                 statusText = "chưa lưu"
             }
         } else if let count = snap?.profiles.count, count > 0 {
             statusText = "\(count) tài khoản"
         } else {
-            statusText = "chưa có tài khoản"
+            statusText = "trống"
         }
 
         let title = NSMutableAttributedString(
@@ -486,7 +694,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let sub = NSMenu()
         sub.autoenablesItems = false
 
-        // 1) Profiles list (exact same for all 3 providers)
+        // 1) Profiles list
         if let profiles = snap?.profiles, !profiles.isEmpty {
             for (idx, p) in profiles.enumerated() {
                 sub.addItem(makeProfileMenuItem(p, shortcutIndex: provider == .claude ? idx : nil))
@@ -499,7 +707,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         sub.addItem(NSMenuItem.separator())
 
-        // 2) Actions (exact same order for all 3 providers)
+        // 2) Smart switch (Claude) + Cycle Next
+        if provider == .claude, let best = snap?.bestAlternative {
+            let bestUsage = best.usage.map { " (\($0.compactText))" } ?? ""
+            let bestIt = NSMenuItem(
+                title: "Tài khoản còn nhiều lượt nhất: \(best.name)\(bestUsage)",
+                action: #selector(actionSwitchBest(_:)),
+                keyEquivalent: ""
+            )
+            bestIt.representedObject = ActionPayload(provider: provider, profileName: best.name)
+            bestIt.target = self
+            sub.addItem(bestIt)
+        }
+
         if (snap?.profiles.count ?? 0) >= 2 {
             let nextIt = NSMenuItem(title: "Đổi tài khoản kế tiếp", action: #selector(actionCycleNext(_:)), keyEquivalent: "")
             nextIt.representedObject = ActionPayload(provider: provider, profileName: nil)
@@ -563,6 +783,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    @objc private func actionSwitchBest(_ sender: NSMenuItem) {
+        guard let payload = sender.representedObject as? ActionPayload else { return }
+        let p = payload.provider
+        statusItem.button?.title = " Đang chuyển..."
+        store.runCLI([p.rawValue, "best"], status: "Đang chuyển sang tài khoản tốt nhất...") { [weak self] ok, err in
+            self?.refreshAndUpdateBar()
+            if !ok { self?.showError(err) }
+        }
+    }
+
     @objc private func actionCycleNext(_ sender: NSMenuItem) {
         guard let payload = sender.representedObject as? ActionPayload else { return }
         cycleProvider(payload.provider)
@@ -580,12 +810,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func actionSaveCurrent(_ sender: NSMenuItem) {
         guard let payload = sender.representedObject as? ActionPayload else { return }
         let p = payload.provider
-        let count = store.snapshots[p]?.profiles.count ?? 0
+        let snap = store.snapshots[p]
+        let count = snap?.profiles.count ?? 0
+        let defaultNote = snap?.liveAutoMeta ?? ""
         guard let res = promptSaveFields(
             title: "Lưu tài khoản \(p.displayName)",
             message: "Đặt tên và ghi chú cho tài khoản đang đăng nhập.",
             defaultName: "acc\(count + 1)",
-            defaultNote: "",
+            defaultNote: defaultNote,
             confirmTitle: "Lưu"
         ) else { return }
 
@@ -601,7 +833,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func actionAddAccount(_ sender: NSMenuItem) {
         guard let payload = sender.representedObject as? ActionPayload else { return }
         let p = payload.provider
-        statusItem.button?.title = " Đang mở login..."
+        statusItem.button?.title = " Đang chuẩn bị..."
         store.runCLI([p.rawValue, "add-prepare"], status: "Đang mở trang đăng nhập \(p.displayName)...") { [weak self] ok, err in
             guard let self else { return }
             self.refreshAndUpdateBar()
@@ -611,9 +843,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
 
             let count = self.store.snapshots[p]?.profiles.count ?? 0
-            let guide = (p == .codex && !p.isAppInstalled(home: self.store.home))
-                ? "1. Mở Terminal và chạy: codex login\n2. Đăng nhập xong, nhập tên bên dưới và bấm Lưu."
-                : "1. Đăng nhập tài khoản mới trong \(p.displayName) vừa mở.\n2. Đăng nhập xong, nhập tên bên dưới và bấm Lưu."
+            let guide: String
+            if p == .claudeCode {
+                guide = "1. Mở Terminal và chạy: claude (để đăng nhập tài khoản mới)\n2. Đăng nhập xong, nhập tên bên dưới và bấm Lưu."
+            } else if p == .codex && !p.isAppInstalled(home: self.store.home) {
+                guide = "1. Mở Terminal và chạy: codex login\n2. Đăng nhập xong, nhập tên bên dưới và bấm Lưu."
+            } else {
+                guide = "1. Đăng nhập tài khoản mới trong \(p.displayName) vừa mở.\n2. Đăng nhập xong, nhập tên bên dưới và bấm Lưu."
+            }
 
             if let res = self.promptSaveFields(
                 title: "Thêm tài khoản \(p.displayName)",
@@ -639,7 +876,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// Unified 1-click Edit dialog: Rename + Edit Note + Delete in one place!
     @objc private func actionEditProfile(_ sender: NSMenuItem) {
         guard let payload = sender.representedObject as? ActionPayload,
               let oldName = payload.profileName,
@@ -662,7 +898,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let noteField = NSTextField(frame: NSRect(x: 0, y: 2, width: 310, height: 24))
         noteField.placeholderString = "Ghi chú (email, gói Pro/Max...)"
-        noteField.stringValue = profile.note
+        noteField.stringValue = !profile.note.isEmpty ? profile.note : profile.autoMeta
 
         container.addSubview(nameField)
         container.addSubview(noteField)
@@ -704,15 +940,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    @objc private func actionSetMenuBarStyle(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let style = MenuBarStyle(rawValue: raw) else { return }
+        menuBarStyle = style
+        refreshAndUpdateBar()
+    }
+
+    @objc private func actionToggleAlert() {
+        usageAlertEnabled.toggle()
+    }
+
+    @objc private func actionUpdateFromGit() {
+        guard let repoPath = store.savedRepoPath else { return }
+        statusItem.button?.title = " Đang cập nhật..."
+        DispatchQueue.global(qos: .userInitiated).async {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/bash")
+            p.arguments = ["-lc", "cd \"\(repoPath)\" && git pull --ff-only && ./install.sh"]
+            let errPipe = Pipe()
+            p.standardOutput = Pipe()
+            p.standardError = errPipe
+            try? p.run()
+            p.waitUntilExit()
+            if p.terminationStatus != 0 {
+                let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "Không cập nhật được từ Git."
+                DispatchQueue.main.async { [weak self] in
+                    self?.refreshAndUpdateBar()
+                    self?.showError(err.trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+            }
+        }
+    }
+
     @objc private func actionOpenApp(_ sender: NSMenuItem) {
         guard let payload = sender.representedObject as? ActionPayload else { return }
         openApp(payload.provider)
     }
 
     private func openApp(_ provider: AIProvider) {
+        guard let appName = provider.appName else { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        p.arguments = ["-a", provider.appName]
+        p.arguments = ["-a", appName]
         try? p.run()
     }
 
