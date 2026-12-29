@@ -3,28 +3,41 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="$HOME/.local/bin"
-APP_DIR="$HOME/Applications/ClaudeSwitcher.app"
+APP_DIR="$HOME/Applications/AI Switcher Tool.app"
+LEGACY_APP_DIR="$HOME/Applications/ClaudeSwitcher.app"
+AGENT_DIR="$HOME/Library/LaunchAgents"
+AGENT_PLIST="$AGENT_DIR/com.local.aiswitchertool.plist"
+LEGACY_PLIST="$AGENT_DIR/com.local.claudeswitcher.plist"
 
-echo "==> Cài đặt claude-switch CLI vào $BIN_DIR..."
+echo "==> Cài đặt ai-switch CLI (và alias claude-switch) vào $BIN_DIR..."
 mkdir -p "$BIN_DIR"
-cp "$REPO_DIR/bin/claude-switch" "$BIN_DIR/claude-switch"
-chmod +x "$BIN_DIR/claude-switch"
+cp "$REPO_DIR/bin/ai-switch" "$BIN_DIR/ai-switch"
+chmod +x "$BIN_DIR/ai-switch"
+ln -sf "$BIN_DIR/ai-switch" "$BIN_DIR/claude-switch"
 
 # Ensure ~/.local/bin is in PATH for zsh
 if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
   if [ -f "$HOME/.zshrc" ] && ! grep -q '\.local/bin' "$HOME/.zshrc"; then
     echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/.zshrc"
-    echo "==> Đã thêm ~/.local/bin vào ~/.zshrc (mở lại terminal để dùng lệnh claude-switch)."
+    echo "==> Đã thêm ~/.local/bin vào ~/.zshrc."
   fi
 fi
 
-echo "==> Biên dịch ClaudeSwitcher.app vào $APP_DIR..."
+echo "==> Biên dịch AI Switcher Tool.app vào $APP_DIR..."
 if ! command -v swiftc >/dev/null 2>&1; then
   echo "Lỗi: Chưa cài Xcode Command Line Tools (swiftc). Chạy: xcode-select --install"
   exit 1
 fi
 
+# Clean up legacy ClaudeSwitcher if present
+launchctl bootout "gui/$(id -u)" "$LEGACY_PLIST" 2>/dev/null || true
+rm -f "$LEGACY_PLIST"
 pkill -x ClaudeSwitcher 2>/dev/null || true
+rm -rf "$LEGACY_APP_DIR"
+
+# Stop existing AI Switcher Tool before replacing binary
+launchctl bootout "gui/$(id -u)" "$AGENT_PLIST" 2>/dev/null || true
+pkill -x AISwitcherTool 2>/dev/null || true
 sleep 0.2
 
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
@@ -35,14 +48,15 @@ swiftc \
   -swift-version 5 \
   -framework AppKit \
   -framework Carbon \
-  -o "$APP_DIR/Contents/MacOS/ClaudeSwitcher" \
-  "$REPO_DIR/app/ClaudeSwitcher.swift"
+  -o "$APP_DIR/Contents/MacOS/AISwitcherTool" \
+  "$REPO_DIR/app/AISwitcherTool.swift"
 
 codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
 
+# Trigger automatic migration of legacy Claude profiles before launching
+"$BIN_DIR/ai-switch" status >/dev/null 2>&1 || true
+
 echo "==> Cài đặt tự khởi động cùng macOS (LaunchAgent)..."
-AGENT_DIR="$HOME/Library/LaunchAgents"
-AGENT_PLIST="$AGENT_DIR/com.local.claudeswitcher.plist"
 mkdir -p "$AGENT_DIR"
 cat > "$AGENT_PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -50,10 +64,10 @@ cat > "$AGENT_PLIST" <<EOF
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.local.claudeswitcher</string>
+    <string>com.local.aiswitchertool</string>
     <key>ProgramArguments</key>
     <array>
-        <string>$APP_DIR/Contents/MacOS/ClaudeSwitcher</string>
+        <string>$APP_DIR/Contents/MacOS/AISwitcherTool</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -63,7 +77,6 @@ cat > "$AGENT_PLIST" <<EOF
 </plist>
 EOF
 
-launchctl bootout "gui/$(id -u)" "$AGENT_PLIST" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$AGENT_PLIST"
 
-echo "Hoàn tất! ClaudeSwitcher đã chạy trên Menu Bar và sẽ tự mở mỗi khi bật máy."
+echo "Hoàn tất! AI Switcher Tool đã chạy trên Menu Bar và sẽ tự mở mỗi khi bật máy."

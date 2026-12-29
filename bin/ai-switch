@@ -1,0 +1,885 @@
+#!/usr/bin/env python3
+"""
+ai-switch — Multi-provider account switcher CLI for macOS.
+
+Supports:
+  - claude      : Claude Desktop (~/Library/Application Support/Claude)
+  - codex       : OpenAI Codex CLI & Desktop (~/.codex/auth.json + Codex App Support)
+  - antigravity : Antigravity Desktop (~/Library/Application Support/Antigravity + state)
+
+Profiles are stored per-provider under ~/.ai-switcher/<provider>/
+(automatically migrates legacy ~/.claude-desktop-switcher/ on first run).
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+SWITCHER_ROOT = Path.home() / ".ai-switcher"
+LEGACY_CLAUDE_ROOT = Path.home() / ".claude-desktop-switcher"
+GUI_APP_PATH = Path.home() / "Applications" / "AI Switcher Tool.app"
+
+PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
+RESERVED_NAMES = {
+    "list", "ls", "next", "n", "prev", "p", "use", "save", "add",
+    "add-prepare", "add-cancel", "rm", "remove", "rename", "reorder",
+    "status", "restore-backup", "gui", "note",
+    "claude", "codex", "antigravity",
+}
+
+
+class SwitcherError(RuntimeError):
+    pass
+
+
+# ---------------------------------------------------------------------------
+# Provider Definitions
+# ---------------------------------------------------------------------------
+
+class ProviderConfig:
+    def __init__(
+        self,
+        key: str,
+        display_name: str,
+        app_name: str,
+        process_name: str,
+        support_dir: Path,
+        session_files: List[str],
+        session_dirs: List[str],
+        extra_files: Optional[Dict[str, Path]] = None,
+    ) -> None:
+        self.key = key
+        self.display_name = display_name
+        self.app_name = app_name
+        self.process_name = process_name
+        self.support_dir = support_dir
+        self.session_files = session_files
+        self.session_dirs = session_dirs
+        # Mapping of relative snapshot key -> absolute live path outside support_dir
+        self.extra_files: Dict[str, Path] = extra_files or {}
+
+    @property
+    def root_dir(self) -> Path:
+        return SWITCHER_ROOT / self.key
+
+    @property
+    def profiles_dir(self) -> Path:
+        return self.root_dir / "profiles"
+
+    @property
+    def backup_dir(self) -> Path:
+        return self.root_dir / "backups" / "last-before-switch"
+
+    @property
+    def state_file(self) -> Path:
+        return self.root_dir / "state.json"
+
+    def app_installed(self) -> bool:
+        return (
+            Path(f"/Applications/{self.app_name}.app").exists()
+            or (Path.home() / "Applications" / f"{self.app_name}.app").exists()
+        )
+
+
+PROVIDERS: Dict[str, ProviderConfig] = {
+    "claude": ProviderConfig(
+        key="claude",
+        display_name="Claude Desktop",
+        app_name="Claude",
+        process_name="Claude",
+        support_dir=Path.home() / "Library" / "Application Support" / "Claude",
+        session_files=[
+            "Cookies",
+            "Cookies-journal",
+            "DIPS",
+            "DIPS-wal",
+            "DIPS-shm",
+            "Network Persistent State",
+            "Preferences",
+            "SharedStorage",
+            "SharedStorage-wal",
+            "Trust Tokens",
+            "Trust Tokens-journal",
+            "config.json",
+            "plan-usage-history.json",
+            "buddy-tokens.json",
+            "fcache",
+            "ccd-ids.json",
+            "clear-organizations.json",
+        ],
+        session_dirs=[
+            "Local Storage",
+            "Session Storage",
+            "IndexedDB",
+            "WebStorage",
+        ],
+    ),
+    "codex": ProviderConfig(
+        key="codex",
+        display_name="Codex",
+        app_name="Codex",
+        process_name="Codex",
+        support_dir=Path.home() / "Library" / "Application Support" / "Codex" / "Default",
+        session_files=[
+            "Cookies",
+            "Cookies-journal",
+            "DIPS",
+            "DIPS-wal",
+            "Network Persistent State",
+            "Preferences",
+            "Trust Tokens",
+            "Trust Tokens-journal",
+        ],
+        session_dirs=[
+            "Local Storage",
+            "Session Storage",
+        ],
+        extra_files={
+            "_extra_codex_auth.json": Path.home() / ".codex" / "auth.json",
+        },
+    ),
+    "antigravity": ProviderConfig(
+        key="antigravity",
+        display_name="Antigravity",
+        app_name="Antigravity",
+        process_name="Antigravity",
+        support_dir=Path.home() / "Library" / "Application Support" / "Antigravity",
+        session_files=[
+            "credential-user-scope",
+            "Cookies",
+            "Cookies-journal",
+            "DIPS",
+            "DIPS-wal",
+            "Network Persistent State",
+            "Preferences",
+            "SharedStorage",
+            "SharedStorage-wal",
+            "Trust Tokens",
+            "Trust Tokens-journal",
+        ],
+        session_dirs=[
+            "Local Storage",
+            "Session Storage",
+        ],
+        extra_files={
+            "_extra_antigravity_state.pbtxt": Path.home() / ".gemini" / "antigravity" / "antigravity_state.pbtxt",
+        },
+    ),
+}
+
+
+# ---------------------------------------------------------------------------
+# Migration & State Helpers
+# ---------------------------------------------------------------------------
+
+def maybe_migrate_legacy_claude() -> None:
+    claude_root = PROVIDERS["claude"].root_dir
+    if claude_root.exists() or not LEGACY_CLAUDE_ROOT.exists():
+        return
+    legacy_state = LEGACY_CLAUDE_ROOT / "state.json"
+    legacy_profiles = LEGACY_CLAUDE_ROOT / "profiles"
+    if not legacy_state.exists() and not legacy_profiles.exists():
+        return
+
+    SWITCHER_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    claude_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if legacy_state.is_file():
+        shutil.copy2(legacy_state, claude_root / "state.json")
+    if legacy_profiles.is_dir():
+        shutil.copytree(legacy_profiles, claude_root / "profiles", symlinks=True)
+    legacy_backups = LEGACY_CLAUDE_ROOT / "backups"
+    if legacy_backups.is_dir():
+        shutil.copytree(legacy_backups, claude_root / "backups", symlinks=True)
+
+
+def ensure_provider_dirs(p: ProviderConfig) -> None:
+    maybe_migrate_legacy_claude()
+    SWITCHER_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    p.root_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    p.profiles_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    p.backup_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for d in (SWITCHER_ROOT, p.root_dir, p.profiles_dir):
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
+
+
+def load_state(p: ProviderConfig) -> Dict[str, Any]:
+    ensure_provider_dirs(p)
+    if not p.state_file.exists():
+        return {"active": None, "order": [], "profiles": {}}
+    try:
+        data = json.loads(p.state_file.read_text(encoding="utf-8"))
+        data.setdefault("active", None)
+        data.setdefault("order", [])
+        data.setdefault("profiles", {})
+        return data
+    except Exception as exc:
+        raise SwitcherError(f"Không đọc được {p.state_file}: {exc}")
+
+
+def save_state(p: ProviderConfig, state: Dict[str, Any]) -> None:
+    ensure_provider_dirs(p)
+    tmp = p.state_file.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(p.state_file)
+
+
+def validate_profile_name(name: str) -> str:
+    if not PROFILE_NAME_RE.match(name):
+        raise SwitcherError(
+            f"Tên profile không hợp lệ: '{name}'. Chỉ dùng chữ, số, '.', '_', '-' (tối đa 48 ký tự)."
+        )
+    if name in RESERVED_NAMES:
+        raise SwitcherError(f"Tên '{name}' trùng với tên lệnh. Hãy chọn tên khác (ví dụ: acc1, work, personal).")
+    return name
+
+
+def now_iso() -> str:
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+# ---------------------------------------------------------------------------
+# Identity & Usage Extraction per Provider
+# ---------------------------------------------------------------------------
+
+def read_claude_account_info(base_dir: Path) -> Dict[str, Optional[str]]:
+    cfg_path = base_dir / "config.json"
+    if not cfg_path.exists():
+        return {"account_uuid": None, "org_uuid": None}
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        acc = data.get("lastKnownAccountUuid")
+        org = data.get("lastActiveOrgUuid")
+        return {
+            "account_uuid": str(acc) if acc else None,
+            "org_uuid": str(org) if org else None,
+        }
+    except Exception:
+        return {"account_uuid": None, "org_uuid": None}
+
+
+def read_claude_usage(base_dir: Path) -> Optional[Dict[str, Any]]:
+    usage_path = base_dir / "plan-usage-history.json"
+    if not usage_path.exists():
+        return None
+    try:
+        data = json.loads(usage_path.read_text(encoding="utf-8"))
+        samples = data.get("samples") or []
+        if not samples:
+            return None
+        org_uuid = read_claude_account_info(base_dir).get("org_uuid")
+        matched = [s for s in samples if org_uuid and s.get("org") == org_uuid]
+        latest = matched[-1] if matched else samples[-1]
+        u = latest.get("u") or {}
+        return {
+            "fh": u.get("fh"),
+            "sd": u.get("sd"),
+            "t": latest.get("t"),
+            "org": latest.get("org"),
+        }
+    except Exception:
+        return None
+
+
+def read_codex_account_id(auth_path: Path) -> Optional[str]:
+    if not auth_path.is_file():
+        return None
+    try:
+        data = json.loads(auth_path.read_text(encoding="utf-8"))
+        tokens = data.get("tokens") or {}
+        acc = tokens.get("account_id")
+        if acc:
+            return str(acc)
+        api_key = data.get("OPENAI_API_KEY")
+        if api_key:
+            return "apikey-" + hashlib.sha256(str(api_key).encode()).hexdigest()[:8]
+        mode = data.get("auth_mode")
+        return str(mode) if mode else None
+    except Exception:
+        return None
+
+
+def read_antigravity_scope(scope_path: Path) -> Optional[str]:
+    if not scope_path.is_file():
+        return None
+    try:
+        val = scope_path.read_text(encoding="utf-8", errors="ignore").strip()
+        return val if val else None
+    except Exception:
+        return None
+
+
+def read_live_account_id(p: ProviderConfig) -> Optional[str]:
+    if p.key == "claude":
+        return read_claude_account_info(p.support_dir)["account_uuid"]
+    if p.key == "codex":
+        return read_codex_account_id(p.extra_files["_extra_codex_auth.json"])
+    if p.key == "antigravity":
+        return read_antigravity_scope(p.support_dir / "credential-user-scope")
+    return None
+
+
+def format_usage_short(usage: Optional[Dict[str, Any]]) -> str:
+    if not usage:
+        return "-"
+    fh = usage.get("fh")
+    sd = usage.get("sd")
+    fh_s = f"{fh}%" if fh is not None else "-"
+    sd_s = f"{sd}%" if sd is not None else "-"
+    return f"5h:{fh_s} 7d:{sd_s}"
+
+
+# ---------------------------------------------------------------------------
+# Process Control
+# ---------------------------------------------------------------------------
+
+def is_app_running(p: ProviderConfig) -> bool:
+    res = subprocess.run(["pgrep", "-x", p.process_name], capture_output=True)
+    return res.returncode == 0
+
+
+def quit_app(p: ProviderConfig, timeout: float = 10.0) -> bool:
+    if not is_app_running(p):
+        return False
+
+    print(f"Đang đóng {p.display_name}...")
+    subprocess.run(
+        ["osascript", "-e", f'tell application "{p.app_name}" to quit'],
+        capture_output=True,
+    )
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not is_app_running(p):
+            time.sleep(0.4)
+            return True
+        time.sleep(0.25)
+
+    subprocess.run(["pkill", "-TERM", "-x", p.process_name], capture_output=True)
+    deadline = time.monotonic() + 4.0
+    while time.monotonic() < deadline:
+        if not is_app_running(p):
+            time.sleep(0.4)
+            return True
+        time.sleep(0.25)
+
+    subprocess.run(["pkill", "-KILL", "-x", p.process_name], capture_output=True)
+    time.sleep(0.5)
+    if is_app_running(p):
+        raise SwitcherError(f"Không thể đóng {p.display_name}. Hãy đóng app thủ công rồi thử lại.")
+    return True
+
+
+def launch_app(p: ProviderConfig) -> None:
+    if not p.app_installed():
+        return
+    print(f"Đang mở lại {p.display_name}...")
+    res = subprocess.run(["open", "-a", p.app_name], capture_output=True, text=True)
+    if res.returncode != 0:
+        raise SwitcherError(f"Không mở được {p.display_name}: {res.stderr.strip()}")
+    subprocess.run(
+        ["osascript", "-e", f'tell application "{p.app_name}" to activate'],
+        capture_output=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Snapshot Copy / Clear / Restore
+# ---------------------------------------------------------------------------
+
+def snapshot_live_to(p: ProviderConfig, dst: Path) -> int:
+    if dst.exists():
+        shutil.rmtree(dst)
+    dst.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    copied = 0
+    if p.support_dir.is_dir():
+        for fname in p.session_files:
+            src_file = p.support_dir / fname
+            if src_file.is_file():
+                shutil.copy2(src_file, dst / fname)
+                copied += 1
+        for dname in p.session_dirs:
+            src_dir = p.support_dir / dname
+            if src_dir.is_dir():
+                shutil.copytree(src_dir, dst / dname, symlinks=True)
+                copied += 1
+
+    for snap_key, live_path in p.extra_files.items():
+        if live_path.is_file():
+            shutil.copy2(live_path, dst / snap_key)
+            copied += 1
+
+    return copied
+
+
+def clear_live_session(p: ProviderConfig) -> None:
+    if p.support_dir.is_dir():
+        for fname in p.session_files:
+            target = p.support_dir / fname
+            if target.is_file() or target.is_symlink():
+                target.unlink()
+        for dname in p.session_dirs:
+            target = p.support_dir / dname
+            if target.is_dir():
+                shutil.rmtree(target)
+
+    for _, live_path in p.extra_files.items():
+        if live_path.is_file() or live_path.is_symlink():
+            live_path.unlink()
+
+
+def apply_snapshot_to_live(p: ProviderConfig, profile_dir: Path) -> int:
+    clear_live_session(p)
+    restored = 0
+
+    has_support_items = any((profile_dir / f).exists() for f in p.session_files + p.session_dirs)
+    if has_support_items:
+        p.support_dir.mkdir(parents=True, exist_ok=True)
+        for fname in p.session_files:
+            src_file = profile_dir / fname
+            if src_file.is_file():
+                shutil.copy2(src_file, p.support_dir / fname)
+                restored += 1
+        for dname in p.session_dirs:
+            src_dir = profile_dir / dname
+            if src_dir.is_dir():
+                shutil.copytree(src_dir, p.support_dir / dname, symlinks=True)
+                restored += 1
+
+    for snap_key, live_path in p.extra_files.items():
+        src_extra = profile_dir / snap_key
+        if src_extra.is_file():
+            live_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_extra, live_path)
+            try:
+                os.chmod(live_path, 0o600)
+            except OSError:
+                pass
+            restored += 1
+
+    return restored
+
+
+def backup_live(p: ProviderConfig) -> None:
+    snapshot_live_to(p, p.backup_dir)
+
+
+def sync_active_if_safe(p: ProviderConfig, state: Dict[str, Any]) -> None:
+    active = state.get("active")
+    if not active or active not in state["profiles"]:
+        return
+    profile_dir = p.profiles_dir / active
+    if not profile_dir.is_dir():
+        return
+
+    recorded_id = state["profiles"][active].get("account_uuid")
+    live_id = read_live_account_id(p)
+
+    if not live_id:
+        return
+    if recorded_id and recorded_id != live_id:
+        print(f"Cảnh báo: Tài khoản đang đăng nhập khác với profile '{active}'. Giữ nguyên bản lưu của '{active}'.")
+        return
+
+    snapshot_live_to(p, profile_dir)
+    state["profiles"][active]["account_uuid"] = live_id
+    state["profiles"][active]["last_saved"] = now_iso()
+
+
+# ---------------------------------------------------------------------------
+# Subcommand Implementations
+# ---------------------------------------------------------------------------
+
+def cmd_save(p: ProviderConfig, args: argparse.Namespace) -> None:
+    name = validate_profile_name(args.name)
+    state = load_state(p)
+    was_running = quit_app(p)
+
+    live_id = read_live_account_id(p)
+    profile_dir = p.profiles_dir / name
+    count = snapshot_live_to(p, profile_dir)
+    if count == 0:
+        raise SwitcherError(f"Không tìm thấy dữ liệu phiên đăng nhập nào cho {p.display_name}.")
+
+    meta = state["profiles"].get(name, {})
+    meta.setdefault("created_at", now_iso())
+    meta["last_saved"] = now_iso()
+    meta["last_used"] = now_iso()
+    meta["account_uuid"] = live_id
+    if args.note is not None:
+        meta["note"] = args.note
+
+    state["profiles"][name] = meta
+    if name not in state["order"]:
+        state["order"].append(name)
+    state["active"] = name
+    save_state(p, state)
+
+    print(f"[{p.key}] Đã lưu profile '{name}' ({count} mục).")
+    if not args.no_launch and (was_running or args.launch):
+        launch_app(p)
+
+
+def cmd_add_prepare(p: ProviderConfig) -> None:
+    state = load_state(p)
+    quit_app(p)
+    sync_active_if_safe(p, state)
+    backup_live(p)
+    clear_live_session(p)
+    state["active"] = None
+    save_state(p, state)
+    launch_app(p)
+    if p.key == "codex" and not p.app_installed():
+        print("[codex] Đã xóa auth hiện tại. Hãy chạy `codex login` rồi lưu profile.")
+    else:
+        print(f"[{p.key}] Đã mở màn hình đăng nhập {p.display_name} cho tài khoản mới.")
+
+
+def cmd_add_cancel(p: ProviderConfig) -> None:
+    quit_app(p)
+    if p.backup_dir.is_dir():
+        apply_snapshot_to_live(p, p.backup_dir)
+    launch_app(p)
+    print(f"[{p.key}] Đã khôi phục phiên trước đó.")
+
+
+def cmd_add(p: ProviderConfig, args: argparse.Namespace) -> None:
+    name = validate_profile_name(args.name)
+    state = load_state(p)
+    if name in state["profiles"] and not args.force:
+        raise SwitcherError(f"Profile '{name}' đã tồn tại. Dùng --force để ghi đè.")
+
+    cmd_add_prepare(p)
+    print()
+    if p.key == "codex" and not p.app_installed():
+        print(f"==> Hãy mở terminal khác chạy `codex login` cho tài khoản '{name}'.")
+    else:
+        print(f"==> Hãy đăng nhập tài khoản '{name}' trên {p.display_name}.")
+    try:
+        input("==> Đăng nhập xong nhấn [Enter] để lưu (Ctrl+C để hủy)...")
+    except KeyboardInterrupt:
+        print("\nĐã hủy. Đang khôi phục phiên trước đó...")
+        cmd_add_cancel(p)
+        sys.exit(1)
+
+    quit_app(p)
+    live_id = read_live_account_id(p)
+    count = snapshot_live_to(p, p.profiles_dir / name)
+    state = load_state(p)
+    state["profiles"][name] = {
+        "created_at": now_iso(),
+        "last_saved": now_iso(),
+        "last_used": now_iso(),
+        "account_uuid": live_id,
+        "note": args.note or "",
+    }
+    if name not in state["order"]:
+        state["order"].append(name)
+    state["active"] = name
+    save_state(p, state)
+    print(f"[{p.key}] Đã thêm profile '{name}' ({count} mục).")
+    if not args.no_launch:
+        launch_app(p)
+
+
+def switch_to(p: ProviderConfig, name: str, no_launch: bool = False) -> None:
+    state = load_state(p)
+    if name not in state["profiles"]:
+        raise SwitcherError(f"[{p.key}] Không tìm thấy profile '{name}'.")
+    profile_dir = p.profiles_dir / name
+    if not profile_dir.is_dir():
+        raise SwitcherError(f"Thiếu thư mục profile: {profile_dir}")
+
+    quit_app(p)
+    sync_active_if_safe(p, state)
+    backup_live(p)
+
+    restored = apply_snapshot_to_live(p, profile_dir)
+    state["active"] = name
+    state["profiles"][name]["last_used"] = now_iso()
+    save_state(p, state)
+
+    print(f"[{p.key}] Đã chuyển sang '{name}' ({restored} mục).")
+    if not no_launch:
+        launch_app(p)
+
+
+def cmd_cycle(p: ProviderConfig, step: int, no_launch: bool = False) -> None:
+    state = load_state(p)
+    order: List[str] = [x for x in state["order"] if x in state["profiles"]]
+    if not order:
+        raise SwitcherError(f"[{p.key}] Chưa có profile nào. Chạy: ai-switch {p.key} save acc1")
+    if len(order) == 1:
+        if state.get("active") != order[0]:
+            switch_to(p, order[0], no_launch=no_launch)
+        else:
+            print(f"[{p.key}] Chỉ có 1 profile ('{order[0]}').")
+        return
+    active = state.get("active")
+    idx = (order.index(active) + step) % len(order) if active in order else 0
+    switch_to(p, order[idx], no_launch=no_launch)
+
+
+def cmd_list(p: ProviderConfig) -> None:
+    state = load_state(p)
+    order: List[str] = [x for x in state["order"] if x in state["profiles"]]
+    active = state.get("active")
+    live_id = read_live_account_id(p)
+
+    print(f"=== {p.display_name} ({p.key}) ===")
+    if not order:
+        print(f"  Chưa có profile nào. Chạy: ai-switch {p.key} save acc1")
+        return
+
+    for i, name in enumerate(order, 1):
+        meta = state["profiles"][name]
+        is_act = (name == active) and (live_id is not None)
+        marker = "*" if is_act else " "
+        extra = ""
+        if p.key == "claude":
+            src = p.support_dir if is_act else (p.profiles_dir / name)
+            u = read_claude_usage(src) or (read_claude_usage(p.profiles_dir / name) if is_act else None)
+            extra = f"  [{format_usage_short(u)}]"
+        note = f"  ({meta.get('note')})" if meta.get("note") else ""
+        print(f" {marker} {i}. {name:<18}{extra}{note}")
+
+
+def cmd_status(p: ProviderConfig) -> None:
+    state = load_state(p)
+    active = state.get("active") or "-"
+    live_id = read_live_account_id(p)
+    running = "Đang chạy" if is_app_running(p) else "Đã đóng"
+    usage = ""
+    if p.key == "claude":
+        u = read_claude_usage(p.support_dir)
+        usage = f" | {format_usage_short(u)}"
+    print(f"[{p.key:<11}] active={active:<14} live={(live_id[:10] if live_id else '-'):<10} app={running:<9} saved={len(state['profiles'])}{usage}")
+
+
+def cmd_rename(p: ProviderConfig, old: str, new: str) -> None:
+    new = validate_profile_name(new)
+    state = load_state(p)
+    if old not in state["profiles"]:
+        raise SwitcherError(f"Không tìm thấy profile '{old}'.")
+    if new in state["profiles"]:
+        raise SwitcherError(f"Profile '{new}' đã tồn tại.")
+    (p.profiles_dir / old).rename(p.profiles_dir / new)
+    state["profiles"][new] = state["profiles"].pop(old)
+    state["order"] = [new if x == old else x for x in state["order"]]
+    if state.get("active") == old:
+        state["active"] = new
+    save_state(p, state)
+    print(f"[{p.key}] Đã đổi tên '{old}' -> '{new}'.")
+
+
+def cmd_note(p: ProviderConfig, name: str, note: str) -> None:
+    state = load_state(p)
+    if name not in state["profiles"]:
+        raise SwitcherError(f"Không tìm thấy profile '{name}'.")
+    state["profiles"][name]["note"] = note
+    save_state(p, state)
+    print(f"[{p.key}] Đã cập nhật ghi chú cho '{name}'.")
+
+
+def cmd_reorder(p: ProviderConfig, name: str, direction: str) -> None:
+    state = load_state(p)
+    order: List[str] = [x for x in state["order"] if x in state["profiles"]]
+    if name not in order:
+        raise SwitcherError(f"Không tìm thấy profile '{name}'.")
+    idx = order.index(name)
+    if direction == "up" and idx > 0:
+        order[idx - 1], order[idx] = order[idx], order[idx - 1]
+    elif direction == "down" and idx < len(order) - 1:
+        order[idx + 1], order[idx] = order[idx], order[idx + 1]
+    state["order"] = order
+    save_state(p, state)
+    print(f"[{p.key}] Đã đổi thứ tự '{name}' ({direction}).")
+
+
+def cmd_remove(p: ProviderConfig, name: str, yes: bool) -> None:
+    state = load_state(p)
+    if name not in state["profiles"]:
+        raise SwitcherError(f"Không tìm thấy profile '{name}'.")
+    if not yes:
+        ans = input(f"Xóa profile '{name}' ({p.key})? [y/N]: ").strip().lower()
+        if ans not in ("y", "yes"):
+            print("Đã hủy.")
+            return
+    pdir = p.profiles_dir / name
+    if pdir.exists():
+        shutil.rmtree(pdir)
+    state["profiles"].pop(name, None)
+    state["order"] = [x for x in state["order"] if x != name]
+    if state.get("active") == name:
+        state["active"] = None
+    save_state(p, state)
+    print(f"[{p.key}] Đã xóa profile '{name}'.")
+
+
+def cmd_gui() -> None:
+    if not GUI_APP_PATH.exists():
+        raise SwitcherError(f"Chưa tìm thấy {GUI_APP_PATH}.")
+    subprocess.run(["open", str(GUI_APP_PATH)], check=True)
+
+
+# ---------------------------------------------------------------------------
+# CLI Entry Point
+# ---------------------------------------------------------------------------
+
+def build_action_parser(prog: str) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog=prog, description="AI Switcher Tool CLI (Claude, Codex, Antigravity)")
+    sub = parser.add_subparsers(dest="command")
+
+    p_save = sub.add_parser("save", help="Lưu tài khoản đang đăng nhập")
+    p_save.add_argument("name")
+    p_save.add_argument("--note", default=None)
+    p_save.add_argument("--launch", action="store_true")
+    p_save.add_argument("--no-launch", action="store_true")
+
+    p_add = sub.add_parser("add", help="Đăng nhập & lưu tài khoản mới")
+    p_add.add_argument("name")
+    p_add.add_argument("--note", default="")
+    p_add.add_argument("--force", action="store_true")
+    p_add.add_argument("--no-launch", action="store_true")
+
+    p_use = sub.add_parser("use", help="Chuyển sang 1 profile")
+    p_use.add_argument("name")
+    p_use.add_argument("--no-launch", action="store_true")
+
+    p_next = sub.add_parser("next", aliases=["n"], help="Đổi sang tài khoản kế tiếp")
+    p_next.add_argument("--no-launch", action="store_true")
+
+    p_prev = sub.add_parser("prev", aliases=["p"], help="Đổi sang tài khoản trước đó")
+    p_prev.add_argument("--no-launch", action="store_true")
+
+    sub.add_parser("list", aliases=["ls"], help="Xem danh sách profile")
+    sub.add_parser("status", help="Xem trạng thái hiện tại")
+
+    p_ren = sub.add_parser("rename", help="Đổi tên profile")
+    p_ren.add_argument("old")
+    p_ren.add_argument("new")
+
+    p_note = sub.add_parser("note", help="Cập nhật ghi chú")
+    p_note.add_argument("name")
+    p_note.add_argument("note")
+
+    p_ord = sub.add_parser("reorder", help="Đổi thứ tự profile")
+    p_ord.add_argument("name")
+    p_ord.add_argument("direction", choices=["up", "down"])
+
+    p_rm = sub.add_parser("remove", aliases=["rm"], help="Xóa profile")
+    p_rm.add_argument("name")
+    p_rm.add_argument("-y", "--yes", action="store_true")
+
+    sub.add_parser("gui", help="Mở AI Switcher Tool trên Menu Bar")
+    sub.add_parser("add-prepare", help=argparse.SUPPRESS)
+    sub.add_parser("add-cancel", help=argparse.SUPPRESS)
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    maybe_migrate_legacy_claude()
+    prog_name = Path(sys.argv[0]).name
+    argv = list(sys.argv[1:] if argv is None else argv)
+
+    # Top-level global commands when invoked as `ai-switch`
+    if prog_name != "claude-switch":
+        if not argv or argv[0] in ("-h", "--help"):
+            print("AI Switcher Tool CLI — Đổi nhanh tài khoản Claude, Codex, Antigravity")
+            print()
+            print("Cách dùng:")
+            print("  ai-switch <claude|codex|antigravity> <list|use|next|save|add|rename|note|remove|status>")
+            print("  ai-switch status          # Xem trạng thái cả 3 công cụ")
+            print("  ai-switch list            # Xem tất cả profile đã lưu")
+            print("  ai-switch gui             # Mở ứng dụng AI Switcher Tool trên Menu Bar")
+            return 0
+        if argv[0] == "gui":
+            cmd_gui()
+            return 0
+        if argv[0] == "status" and len(argv) == 1:
+            for key in ("claude", "codex", "antigravity"):
+                cmd_status(PROVIDERS[key])
+            return 0
+        if argv[0] in ("list", "ls") and len(argv) == 1:
+            for key in ("claude", "codex", "antigravity"):
+                cmd_list(PROVIDERS[key])
+            return 0
+
+    # Determine provider
+    if prog_name == "claude-switch":
+        provider_key = "claude"
+    elif argv and argv[0] in PROVIDERS:
+        provider_key = argv.pop(0)
+    else:
+        provider_key = "claude"
+
+    provider = PROVIDERS[provider_key]
+
+    known_cmds = {
+        "save", "add", "add-prepare", "add-cancel", "use", "next", "n",
+        "prev", "p", "list", "ls", "status", "rename", "reorder", "remove", "rm",
+        "note", "gui", "-h", "--help",
+    }
+    if argv and argv[0] not in known_cmds and not argv[0].startswith("-"):
+        argv = ["use"] + argv
+
+    parser = build_action_parser(f"ai-switch {provider_key}")
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command is None:
+            cmd_list(provider)
+        elif args.command == "save":
+            cmd_save(provider, args)
+        elif args.command == "add":
+            cmd_add(provider, args)
+        elif args.command == "add-prepare":
+            cmd_add_prepare(provider)
+        elif args.command == "add-cancel":
+            cmd_add_cancel(provider)
+        elif args.command == "use":
+            switch_to(provider, args.name, no_launch=args.no_launch)
+        elif args.command in ("next", "n"):
+            cmd_cycle(provider, 1, no_launch=args.no_launch)
+        elif args.command in ("prev", "p"):
+            cmd_cycle(provider, -1, no_launch=args.no_launch)
+        elif args.command in ("list", "ls"):
+            cmd_list(provider)
+        elif args.command == "status":
+            cmd_status(provider)
+        elif args.command == "rename":
+            cmd_rename(provider, args.old, args.new)
+        elif args.command == "note":
+            cmd_note(provider, args.name, args.note)
+        elif args.command == "reorder":
+            cmd_reorder(provider, args.name, args.direction)
+        elif args.command in ("remove", "rm"):
+            cmd_remove(provider, args.name, args.yes)
+        elif args.command == "gui":
+            cmd_gui()
+        return 0
+    except SwitcherError as exc:
+        print(f"Lỗi: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nĐã hủy.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
