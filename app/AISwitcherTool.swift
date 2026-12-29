@@ -383,7 +383,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         btn.title = " AI"
     }
 
-    // MARK: - Clean Flat EVKey-Style Menu
+    // MARK: - 100% Symmetrical EVKey-Style Menu
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         store.refreshAll()
@@ -397,92 +397,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        // 1) Claude accounts directly at top level (1-click switch!)
-        if let claudeSnap = store.snapshots[.claude] {
-            let header = NSMenuItem(title: "Claude", action: nil, keyEquivalent: "")
-            header.isEnabled = false
-            header.attributedTitle = NSAttributedString(
-                string: "CLAUDE",
-                attributes: [
-                    .font: NSFont.systemFont(ofSize: 10.5, weight: .semibold),
-                    .foregroundColor: NSColor.tertiaryLabelColor,
-                ]
-            )
-            menu.addItem(header)
-
-            if claudeSnap.liveIsUnsaved {
-                let uStr = claudeSnap.liveUsage.map { " (\($0.compactText))" } ?? ""
-                let saveItem = NSMenuItem(title: "Lưu tài khoản hiện tại\(uStr) ...", action: #selector(actionSaveCurrent(_:)), keyEquivalent: "")
-                saveItem.representedObject = ActionPayload(provider: .claude, profileName: nil)
-                saveItem.target = self
-                menu.addItem(saveItem)
-            }
-
-            if claudeSnap.profiles.isEmpty && !claudeSnap.liveIsUnsaved {
-                let empty = NSMenuItem(title: "Chưa có tài khoản Claude", action: nil, keyEquivalent: "")
-                empty.isEnabled = false
-                menu.addItem(empty)
-            } else {
-                for (idx, profile) in claudeSnap.profiles.enumerated() {
-                    menu.addItem(makeProfileMenuItem(profile, shortcutIndex: idx))
-                }
-            }
+        // All 3 tools use the EXACT same row + submenu structure
+        for provider in AIProvider.allCases {
+            menu.addItem(makeProviderRowItem(provider))
         }
 
         menu.addItem(NSMenuItem.separator())
 
-        // 2) Codex & Antigravity — 1 compact line each with instant 1-level hover submenu
-        menu.addItem(makeProviderRowItem(.codex))
-        menu.addItem(makeProviderRowItem(.antigravity))
-
-        menu.addItem(NSMenuItem.separator())
-
-        // 3) Quick Actions (all 1 level, zero deep nesting!)
-        let nextClaude = NSMenuItem(title: "Đổi Claude kế tiếp", action: #selector(actionCycleNext(_:)), keyEquivalent: "c")
+        let nextClaude = NSMenuItem(title: "Đổi nhanh Claude kế tiếp", action: #selector(actionCycleNext(_:)), keyEquivalent: "c")
         nextClaude.keyEquivalentModifierMask = [.option, .shift]
         nextClaude.representedObject = ActionPayload(provider: .claude, profileName: nil)
         nextClaude.target = self
         nextClaude.isEnabled = (store.snapshots[.claude]?.profiles.count ?? 0) >= 2
         menu.addItem(nextClaude)
 
-        // "+ Thêm tài khoản ▸"
-        let addMenuHost = NSMenuItem(title: "Thêm tài khoản mới", action: nil, keyEquivalent: "")
-        let addSub = NSMenu()
-        for p in AIProvider.allCases {
-            let item = NSMenuItem(title: "\(p.displayName) ...", action: #selector(actionAddAccount(_:)), keyEquivalent: "")
-            item.representedObject = ActionPayload(provider: p, profileName: nil)
-            item.target = self
-            addSub.addItem(item)
-        }
-        addMenuHost.submenu = addSub
-        menu.addItem(addMenuHost)
-
-        // "Chỉnh sửa tài khoản ▸" (flat list -> 1 click opens Edit/Delete dialog!)
-        let allProfiles = AIProvider.allCases.flatMap { store.snapshots[$0]?.profiles ?? [] }
-        if !allProfiles.isEmpty {
-            let editHost = NSMenuItem(title: "Chỉnh sửa tài khoản", action: nil, keyEquivalent: "")
-            let editSub = NSMenu()
-            for p in AIProvider.allCases {
-                let items = store.snapshots[p]?.profiles ?? []
-                if items.isEmpty { continue }
-                if !editSub.items.isEmpty { editSub.addItem(NSMenuItem.separator()) }
-                for prof in items {
-                    let label = (p == .claude) ? prof.name : "\(p.displayName): \(prof.name)"
-                    let it = NSMenuItem(title: "\(label) ...", action: #selector(actionEditProfile(_:)), keyEquivalent: "")
-                    it.representedObject = ActionPayload(provider: p, profileName: prof.name)
-                    it.target = self
-                    editSub.addItem(it)
-                }
-            }
-            editHost.submenu = editSub
-            menu.addItem(editHost)
-        }
-
-        menu.addItem(NSMenuItem.separator())
-
         let refreshItem = NSMenuItem(title: "Làm mới", action: #selector(actionRefresh), keyEquivalent: "r")
         refreshItem.target = self
         menu.addItem(refreshItem)
+
+        menu.addItem(NSMenuItem.separator())
 
         let quitItem = NSMenuItem(title: "Thoát AI Switcher Tool", action: #selector(actionQuit), keyEquivalent: "q")
         quitItem.target = self
@@ -523,13 +456,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let snap = store.snapshots[provider]
         let statusText: String
         if let active = snap?.activeProfile {
-            statusText = active.name
+            if let u = active.usage {
+                statusText = "\(active.name) · \(u.compactText)"
+            } else {
+                statusText = active.name
+            }
         } else if snap?.liveIsUnsaved == true {
-            statusText = "chưa lưu"
+            if let u = snap?.liveUsage {
+                statusText = "chưa lưu · \(u.compactText)"
+            } else {
+                statusText = "chưa lưu"
+            }
         } else if let count = snap?.profiles.count, count > 0 {
             statusText = "\(count) tài khoản"
         } else {
-            statusText = "trống"
+            statusText = "chưa có tài khoản"
         }
 
         let title = NSMutableAttributedString(
@@ -540,7 +481,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NSAttributedString(
                 string: "   \(statusText)",
                 attributes: [
-                    .font: NSFont.menuFont(ofSize: 12),
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular),
                     .foregroundColor: NSColor.secondaryLabelColor,
                 ]
             )
@@ -552,37 +493,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let sub = NSMenu()
         sub.autoenablesItems = false
 
+        // 1) Profiles list (exact same for all 3 providers)
+        if let profiles = snap?.profiles, !profiles.isEmpty {
+            for (idx, p) in profiles.enumerated() {
+                sub.addItem(makeProfileMenuItem(p, shortcutIndex: provider == .claude ? idx : nil))
+            }
+        } else {
+            let empty = NSMenuItem(title: "Chưa có tài khoản đã lưu", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            sub.addItem(empty)
+        }
+
+        sub.addItem(NSMenuItem.separator())
+
+        // 2) Actions (exact same order for all 3 providers)
+        if (snap?.profiles.count ?? 0) >= 2 {
+            let nextIt = NSMenuItem(title: "Đổi tài khoản kế tiếp", action: #selector(actionCycleNext(_:)), keyEquivalent: "")
+            nextIt.representedObject = ActionPayload(provider: provider, profileName: nil)
+            nextIt.target = self
+            sub.addItem(nextIt)
+        }
+
         if snap?.liveIsUnsaved == true {
             let saveLive = NSMenuItem(title: "Lưu tài khoản hiện tại ...", action: #selector(actionSaveCurrent(_:)), keyEquivalent: "")
             saveLive.representedObject = ActionPayload(provider: provider, profileName: nil)
             saveLive.target = self
             sub.addItem(saveLive)
-            if !(snap?.profiles.isEmpty ?? true) {
-                sub.addItem(NSMenuItem.separator())
-            }
         }
-
-        if let profiles = snap?.profiles, !profiles.isEmpty {
-            for p in profiles {
-                sub.addItem(makeProfileMenuItem(p))
-            }
-            if profiles.count >= 2 {
-                sub.addItem(NSMenuItem.separator())
-                let nextIt = NSMenuItem(title: "Đổi tài khoản kế tiếp", action: #selector(actionCycleNext(_:)), keyEquivalent: "")
-                nextIt.representedObject = ActionPayload(provider: provider, profileName: nil)
-                nextIt.target = self
-                sub.addItem(nextIt)
-            }
-        }
-
-        sub.addItem(NSMenuItem.separator())
 
         let addIt = NSMenuItem(title: "Thêm tài khoản mới ...", action: #selector(actionAddAccount(_:)), keyEquivalent: "")
         addIt.representedObject = ActionPayload(provider: provider, profileName: nil)
         addIt.target = self
         sub.addItem(addIt)
 
+        if let profiles = snap?.profiles, !profiles.isEmpty {
+            let editHost = NSMenuItem(title: "Sửa / Xóa tài khoản", action: nil, keyEquivalent: "")
+            let editSub = NSMenu()
+            for p in profiles {
+                let it = NSMenuItem(title: "\(p.name) ...", action: #selector(actionEditProfile(_:)), keyEquivalent: "")
+                it.representedObject = ActionPayload(provider: provider, profileName: p.name)
+                it.target = self
+                editSub.addItem(it)
+            }
+            editHost.submenu = editSub
+            sub.addItem(editHost)
+        }
+
         if provider.isAppInstalled(home: store.home) {
+            sub.addItem(NSMenuItem.separator())
             let openIt = NSMenuItem(title: "Mở \(provider.displayName)", action: #selector(actionOpenApp(_:)), keyEquivalent: "")
             openIt.representedObject = ActionPayload(provider: provider, profileName: nil)
             openIt.target = self
