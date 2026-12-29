@@ -404,13 +404,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
-        let nextClaude = NSMenuItem(title: "Đổi nhanh Claude kế tiếp", action: #selector(actionCycleNext(_:)), keyEquivalent: "c")
-        nextClaude.keyEquivalentModifierMask = [.option, .shift]
-        nextClaude.representedObject = ActionPayload(provider: .claude, profileName: nil)
-        nextClaude.target = self
-        nextClaude.isEnabled = (store.snapshots[.claude]?.profiles.count ?? 0) >= 2
-        menu.addItem(nextClaude)
-
         let refreshItem = NSMenuItem(title: "Làm mới", action: #selector(actionRefresh), keyEquivalent: "r")
         refreshItem.target = self
         menu.addItem(refreshItem)
