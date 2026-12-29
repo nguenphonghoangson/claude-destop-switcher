@@ -6,14 +6,12 @@ import Foundation
 
 enum AIProvider: String, CaseIterable {
     case claude = "claude"
-    case claudeCode = "claude-code"
     case codex = "codex"
     case antigravity = "antigravity"
 
     var displayName: String {
         switch self {
         case .claude: return "Claude"
-        case .claudeCode: return "Claude Code"
         case .codex: return "Codex"
         case .antigravity: return "Antigravity"
         }
@@ -22,7 +20,6 @@ enum AIProvider: String, CaseIterable {
     var appName: String? {
         switch self {
         case .claude: return "Claude"
-        case .claudeCode: return nil
         case .codex: return "Codex"
         case .antigravity: return "Antigravity"
         }
@@ -32,8 +29,6 @@ enum AIProvider: String, CaseIterable {
         switch self {
         case .claude:
             return home.appendingPathComponent("Library/Application Support/Claude")
-        case .claudeCode:
-            return home.appendingPathComponent(".claude")
         case .codex:
             return home.appendingPathComponent("Library/Application Support/Codex/Default")
         case .antigravity:
@@ -250,12 +245,6 @@ final class MultiSwitcherStore {
                         ? home.appendingPathComponent(".codex/auth.json")
                         : pDir.appendingPathComponent("_extra_codex_auth.json")
                     autoMeta = decodeCodexMeta(from: authUrl).display
-                } else if provider == .claudeCode {
-                    if isActive {
-                        autoMeta = liveMeta
-                    } else if let oa = readClaudeCodeOAuth(from: pDir.appendingPathComponent("oauth_account.json")) {
-                        autoMeta = [oa.emailAddress, oa.organizationName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
-                    }
                 }
 
                 list.append(
@@ -289,14 +278,6 @@ final class MultiSwitcherStore {
             guard let data = try? Data(contentsOf: cfgUrl),
                   let cfg = try? JSONDecoder().decode(ClaudeConfigFile.self, from: data) else { return (nil, "") }
             return (cfg.lastKnownAccountUuid, "")
-
-        case .claudeCode:
-            let url = home.appendingPathComponent(".claude.json")
-            guard let data = try? Data(contentsOf: url),
-                  let parsed = try? JSONDecoder().decode(ClaudeCodeJsonFile.self, from: data),
-                  let oa = parsed.oauthAccount else { return (nil, "") }
-            let meta = [oa.emailAddress, oa.organizationName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
-            return (oa.accountUuid, meta)
 
         case .codex:
             let authUrl = home.appendingPathComponent(".codex/auth.json")
@@ -843,14 +824,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
 
             let count = self.store.snapshots[p]?.profiles.count ?? 0
-            let guide: String
-            if p == .claudeCode {
-                guide = "1. Mở Terminal và chạy: claude (để đăng nhập tài khoản mới)\n2. Đăng nhập xong, nhập tên bên dưới và bấm Lưu."
-            } else if p == .codex && !p.isAppInstalled(home: self.store.home) {
-                guide = "1. Mở Terminal và chạy: codex login\n2. Đăng nhập xong, nhập tên bên dưới và bấm Lưu."
-            } else {
-                guide = "1. Đăng nhập tài khoản mới trong \(p.displayName) vừa mở.\n2. Đăng nhập xong, nhập tên bên dưới và bấm Lưu."
-            }
+            let guide = (p == .codex && !p.isAppInstalled(home: self.store.home))
+                ? "1. Mở Terminal và chạy: codex login\n2. Đăng nhập xong, nhập tên bên dưới và bấm Lưu."
+                : "1. Đăng nhập tài khoản mới trong \(p.displayName) vừa mở.\n2. Đăng nhập xong, nhập tên bên dưới và bấm Lưu."
 
             if let res = self.promptSaveFields(
                 title: "Thêm tài khoản \(p.displayName)",
@@ -954,7 +930,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func actionUpdateFromGit() {
         guard let repoPath = store.savedRepoPath else { return }
         statusItem.button?.title = " Đang cập nhật..."
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/bin/bash")
             p.arguments = ["-lc", "cd \"\(repoPath)\" && git pull --ff-only && ./install.sh"]
@@ -965,7 +941,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             p.waitUntilExit()
             if p.terminationStatus != 0 {
                 let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "Không cập nhật được từ Git."
-                DispatchQueue.main.async { [weak self] in
+                DispatchQueue.main.async {
                     self?.refreshAndUpdateBar()
                     self?.showError(err.trimmingCharacters(in: .whitespacesAndNewlines))
                 }

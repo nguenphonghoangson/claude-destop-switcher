@@ -1,6 +1,6 @@
 # AI Switcher Tool (macOS)
 
-Tool chuyển đổi nhanh nhiều tài khoản cho **Claude Desktop**, **Claude Code CLI**, **Codex** (CLI & Desktop) và **Antigravity** trên macOS — gồm **Menu Bar app native** (kiểu EVKey) + **CLI `ai-switch`**, tự khởi động cùng macOS.
+Tool chuyển đổi nhanh nhiều tài khoản cho **Claude Desktop**, **Codex** (CLI & Desktop) và **Antigravity** trên macOS — gồm **Menu Bar app native** (kiểu EVKey) + **CLI `ai-switch`**, tự khởi động cùng macOS.
 
 ## Yêu cầu
 - macOS 13+ (Apple Silicon hoặc Intel)
